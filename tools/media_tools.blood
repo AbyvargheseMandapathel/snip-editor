@@ -30,6 +30,52 @@ priv fn launch(args: Vec<str>, log: str) -> Option<u64> needs { std.sys.Process 
     .Some(std.text.parse_u64(r.out.trim()) catch { _ => return .None })
 }
 
+/// Like `launch`, but the program runs at below-normal priority, so it cannot starve the window.
+priv fn launch_low(args: Vec<str>, log: str) -> Option<u64> needs { std.sys.Process } {
+    let parts: Vec<str> = []
+    for i in 0..args.len() { parts.push(q(args[i])) }
+    let joined = std.text.join(parts, " ").replace("'", "''")
+    let ps = "$$p = Start-Process -FilePath 'ffmpeg' -ArgumentList '${joined}' -WindowStyle Hidden -RedirectStandardError '${log.replace("'", "''")}' -PassThru; $$p.PriorityClass = 'BelowNormal'; $$p.Id"
+    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps])
+    if r.code != 0 { return .None }
+    .Some(std.text.parse_u64(r.out.trim()) catch { _ => return .None })
+}
+
+/// Starts `prog` in the background without waiting for it (no PowerShell in between, which takes
+/// half a second), with its error text in `log`. Answers its process id.
+priv fn spawn_bg(prog: str, args: Vec<str>, log: str) -> Option<u64> needs { std.sys.Process } {
+    spawn_bg_raw(prog, args, "", log)
+}
+
+/// As `spawn_bg`, but when `raw` is not empty it is the program's whole argument text, passed to
+/// Windows exactly as written (for `cmd /c "a | b"`, where normal argument quoting would break it).
+priv fn spawn_bg_raw(prog: str, args: Vec<str>, raw: str, log: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    if raw.len() > 0 { cmd.raw_win_args = .Some(raw.clone()) }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: if log.len() == 0 { std.sys.Stream.Null } else { std.sys.Stream.File { path: log.clone(), append: false } },
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let c = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
+    match std.sys.IoChild.detach(move c) {
+        std.Result.Ok { value } => .Some(value.to_u64())
+        std.Result.Err { error: std.sys.IoDetachError { child, error: _ } } => {
+            child.abort()
+            .None
+        }
+    }
+}
+
+/// Lowers a running program's priority, in the background (the call returns at once).
+priv fn lower_priority(pid: u64) needs { std.sys.Process } {
+    let _p = spawn_bg_raw("powershell", [], "-NoProfile -NonInteractive -Command \"(Get-Process -Id ${pid}).PriorityClass = 'BelowNormal'\"", "")
+}
+
 priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
     let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", "if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { '1' } else { '0' }"])
     r.out.trim() == "1"
@@ -392,14 +438,14 @@ pub fn play_start(e: Engine, from: f64) -> Option<u64> needs { std.sys.Fs, std.s
     let ins: Vec<str> = []
     for i in 0..g.inputs.len() { ins.push(q(g.inputs[i])) }
     let line = "ffmpeg -y -hide_banner -loglevel error ${std.text.join(ins, " ")} -/filter_complex ${q(gp)} -map [aout] -f wav - | ffplay -nodisp -autoexit -loglevel quiet -i -"
-    let ps = "(Start-Process -FilePath 'cmd' -ArgumentList '/c \"${line.replace("'", "''")}\"' -WindowStyle Hidden -PassThru).Id"
-    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps])
-    if r.code != 0 { return .None }
-    .Some(std.text.parse_u64(r.out.trim()) catch { _ => return .None })
+    // Started in the background, at once. The sound is found again by its graph file name when it
+    // has to be stopped.
+    spawn_bg_raw("cmd", [], "/c \"${line}\"", "${t}/snip_play_launch.log")
 }
 
 /// Stops sound started by `play_start`.
 pub fn play_stop(pid: u64) needs { std.sys.Process } {
+    // `pid` is the cmd that runs ffmpeg and ffplay; /T takes the whole tree with it.
     let _r = run_prog("taskkill", ["/PID", "${pid}", "/T", "/F"])
 }
 
@@ -429,6 +475,102 @@ pub fn render_raw(e: Engine, t: f64, w: u32) -> Option<RawFrame> needs { std.sys
     let ww = w.to_u64()
     if total == 0 || total % (ww * 4) != 0 { return .None }
     .Some(RawFrame { rgba: bytes, w: ww, h: total / (ww * 4) })
+}
+
+/// A running background render of part of the timeline, as many small files of raw frames.
+pub struct StreamStart {
+    pub pid: u64
+    /// File names are `base` + `_00000.rgba`, `_00001.rgba` ...
+    pub base: str
+    pub w: u64
+    pub h: u64
+    /// Frames in each file but the last, and the number of files.
+    pub seg: u64
+    pub nseg: u64
+}
+
+priv fn pad5(n: u64) -> str {
+    let t = "$n"
+    while t.len() < 5 { t = "0$t" }
+    t
+}
+
+pub fn stream_seg_path(base: str, s: u64) -> str { "${base}_${pad5(s)}.rgba" }
+
+/// Starts ffmpeg drawing `total` frames of the timeline from `from` seconds, `w` pixels wide, as raw
+/// RGBA in files of half a second each. Reading only finished files avoids opening a file that is
+/// still being written, which is slow on Windows. `key` keeps chunks apart.
+pub fn stream_start(e: Engine, from: f64, total: u64, w: u32, key: str) -> Option<StreamStart> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let fps = e.p.fps()
+    let tmp = temp_dir()
+    let base = "${tmp}/snip_pv_${key}"
+    let to = from + total.to_f64() / fps
+    let g = build_graph(e.p, from, to, 4, w, base.clone())
+    let gp = "${base}_graph.txt"
+    let seg = std.num.max(std.f64.round(fps * 0.5).to_i64(), 1).to_u64()
+    let nseg = (total + seg - 1) / seg
+    std.sys.Fs.write_atomic(gp, g.script) catch { std.sys.IoError { .. } => return .None }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-threads", "2", "-filter_threads", "2"]
+    for i in 0..g.inputs.len() { args.push(g.inputs[i].clone()) }
+    add_all(mut args, ["-/filter_complex", gp.clone(), "-map", "[vout]", "-c:v", "rawvideo", "-f", "segment", "-segment_format", "rawvideo", "-reset_timestamps", "1"])
+    if nseg > 1 {
+        let cuts: Vec<str> = []
+        for i in 1..nseg { cuts.push("${i * seg}") }
+        add_all(mut args, ["-segment_frames", std.text.join(cuts, ",")])
+    } else {
+        add_all(mut args, ["-segment_time", "9999"])
+    }
+    args.push("${base}_%05d.rgba")
+    let pid = spawn_bg("ffmpeg", args, "${base}.log") ?? { return .None }
+    lower_priority(pid)
+    let ww = w.to_u64()
+    let hh: u64 = if w == e.p.w { e.p.h.to_u64() } else { (std.f64.round(ww.to_f64() * e.p.h.to_f64() / e.p.w.to_f64() / 2.0) * 2.0).to_u64() }
+    .Some(StreamStart { pid, base, w: ww, h: hh, seg, nseg })
+}
+
+/// True when file number `s` of a stream is complete: the next one exists, or (for the last one) it
+/// holds all its frames.
+pub fn stream_seg_done(base: str, s: u64, nseg: u64, seg: u64, total: u64, w: u64, h: u64) -> bool needs { std.sys.Fs } {
+    if s + 1 < nseg {
+        let _st = std.sys.Fs.lstat(stream_seg_path(base.clone(), s + 1)) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    let fd = std.sys.Fs.open(stream_seg_path(base.clone(), s), std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return false }
+    let len = std.sys.Fs.size(fd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return false
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let have = total - s * seg
+    let want = (if have < seg { have } else { seg }) * w * h * 4
+    len >= want
+}
+
+/// Frame `off` of finished file `s`.
+pub fn stream_seg_frame(base: str, s: u64, off: u64, w: u64, h: u64) -> Option<RawFrame> needs { std.sys.Fs } {
+    let bytes = w * h * 4
+    let fd = std.sys.Fs.open(stream_seg_path(base, s), std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return .None }
+    let data = std.sys.Fs.read_exact_at(fd, off * bytes, bytes) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .Some(RawFrame { rgba: data, w, h })
+}
+
+/// Stops a stream and deletes its files.
+pub fn stream_stop(pid: u64, base: str, nseg: u64) needs { std.sys.Fs, std.sys.Process } {
+    let _r = run_prog("taskkill", ["/PID", "${pid}", "/T", "/F"])
+    for s in 0..(nseg + 1) {
+        let _d = try { std.sys.Fs.remove(stream_seg_path(base.clone(), s))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    for name in ["${base}_graph.txt", "${base}.log"] {
+        let _d = try { std.sys.Fs.remove(name)?; true } catch { std.sys.IoError { .. } => false }
+    }
 }
 
 /// A small picture of a video or image file (a frame a little way in), `w` pixels wide.

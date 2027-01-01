@@ -78,6 +78,13 @@ pub struct App {
     /// Clock time (ms) and frame where playback started, so the playhead keeps real speed.
     pub play_ms0: i64
     pub play_head0: i64
+    pub pv_cur: Option<PvChunk>
+    pub pv_nxt: Option<PvChunk>
+    pub pv_seq: u64
+    /// Waiting for the first frames before the clock and sound start.
+    pub buffering: bool
+    pub buf_t0: i64
+    pub pv_shown: i64
 }
 
 /// A new, empty window state.
@@ -87,7 +94,7 @@ priv fn default_export() -> str needs { std.sys.Env } {
 }
 
 pub fn app_new() -> App needs { std.sys.Env } {
-    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0 }
+    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0, pv_cur: .None, pv_nxt: .None, pv_seq: 0, buffering: false, buf_t0: 0, pv_shown: -1 }
 }
 
 // ---------------------------------------------------------------- palette
@@ -735,32 +742,59 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         }
         .Play => {
             a.playing = !a.playing
+            pv_stop(mut a)
             if a.audio != 0 {
                 play_stop(a.audio)
                 a.audio = 0
             }
+            a.buffering = false
             if a.playing {
-                a.play_ms0 = now_ms()
-                a.play_head0 = a.head
-                a.audio = play_start(a.e, p.secs(a.head)) ?? 0
-                cmds.after(std.time.millis(33), Msg.Tick)
+                // Start drawing first, and start the clock and sound once some frames are ready.
+                a.pv_cur = pv_begin(mut a, a.head)
+                a.buffering = a.pv_cur is .Some(_)
+                a.buf_t0 = now_ms()
+                if !a.buffering {
+                    a.audio = play_start(a.e, p.secs(a.head)) ?? 0
+                    a.play_ms0 = now_ms()
+                    a.play_head0 = a.head
+                }
+                cmds.after(std.time.millis(16), Msg.Tick)
             }
         }
         .Tick => {
             if a.playing {
+                if a.buffering {
+                    // Hold still until about a second of frames is ready (or five seconds pass).
+                    let ready = match a.pv_cur {
+                        .Some(c) => {
+                            let c2 = pv_advance(c)
+                            a.pv_cur = .Some(c2.clone())
+                            c2.ready >= 2 || c2.ready >= c2.nseg
+                        }
+                        .None => true
+                    }
+                    if ready || now_ms() - a.buf_t0 > 5000 {
+                        a.buffering = false
+                        a.audio = play_start(a.e, p.secs(a.head)) ?? 0
+                        a.play_ms0 = now_ms()
+                        a.play_head0 = a.head
+                    }
+                    cmds.after(std.time.millis(16), Msg.Tick)
+                    return move cmds
+                }
                 // The playhead follows the clock, so drawing a slow frame skips frames instead of slowing playback.
                 let elapsed = (now_ms() - a.play_ms0).to_f64() / 1000.0
                 a.head = a.play_head0 + std.f64.round(elapsed * fps).to_i64()
-                a.want = true
                 if a.head >= p.len() {
                     a.head = 0
                     a.playing = false
+                    pv_stop(mut a)
                     if a.audio != 0 {
                         play_stop(a.audio)
                         a.audio = 0
                     }
                 } else {
-                    cmds.after(std.time.millis(33), Msg.Tick)
+                    cmds.after(std.time.millis(16), Msg.Tick)
                 }
             }
         }
@@ -946,6 +980,82 @@ priv fn thumbs_step(mut a: App, mut sh: ui.Window) needs { ui.WindowHost, std.sy
     }
 }
 
+priv fn pv_covers(c: Option<PvChunk>, head: i64) -> bool {
+    match c {
+        .Some(x) => head >= x.start && head < x.start + x.frames
+        .None => false
+    }
+}
+
+/// Stops the background drawing for playback and deletes its files.
+priv fn pv_stop(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    if a.pv_cur is .Some(c) { stream_stop(c.pid, c.base.clone(), c.nseg) }
+    if a.pv_nxt is .Some(c) { stream_stop(c.pid, c.base.clone(), c.nseg) }
+    a.pv_cur = .None
+    a.pv_nxt = .None
+    a.pv_shown = -1
+}
+
+/// Starts drawing about six seconds of the timeline from `start`.
+priv fn pv_begin(mut a: App, start: i64) -> Option<PvChunk> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let p = a.e.p
+    let frames = std.num.max(std.f64.round(p.fps() * 6.0).to_i64(), 1)
+    let end = std.num.min(start + frames, p.len())
+    if end <= start { return .None }
+    a.pv_seq += 1
+    // Fast projects get a smaller picture, so each frame is cheaper to move to the screen.
+    let width: u32 = if p.fps() > 31.0 { 320 } else { 426 }
+    let r = stream_start(a.e, p.secs(start), (end - start).to_u64(), width, "${a.pv_seq}") ?? { return .None }
+    .Some(PvChunk { pid: r.pid, base: r.base.clone(), start, frames: end - start, w: r.w, h: r.h, seg: r.seg, nseg: r.nseg, ready: 0 })
+}
+
+/// One playback tick: keeps the next stretch drawing ahead of the playhead and shows the frame the
+/// clock says is due (the latest drawn one if ffmpeg is behind). One ffmpeg draws many frames, so
+/// this is a file read per tick, not a new program.
+priv fn play_step(mut a: App, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let head = a.head
+    if !pv_covers(a.pv_cur, head) {
+        if pv_covers(a.pv_nxt, head) {
+            if a.pv_cur is .Some(c) { stream_stop(c.pid, c.base.clone(), c.nseg) }
+            a.pv_cur = a.pv_nxt.clone()
+            a.pv_nxt = .None
+        } else {
+            pv_stop(mut a)
+            a.pv_cur = pv_begin(mut a, head)
+        }
+    }
+    let cur = match a.pv_cur {
+        .Some(c) => c
+        .None => {
+            refresh_frame(mut a, mut sh)
+            return
+        }
+    }
+    if a.pv_nxt is .None && head >= cur.start + cur.frames / 2 && cur.start + cur.frames < a.e.p.len() {
+        a.pv_nxt = pv_begin(mut a, cur.start + cur.frames)
+    }
+    let c2 = pv_advance(cur)
+    a.pv_cur = .Some(c2.clone())
+    let ready_frames = std.num.min((c2.ready * c2.seg).to_i64(), c2.frames)
+    if ready_frames <= 0 { return }
+    let k = std.num.min(std.num.max(head - c2.start, 0), ready_frames - 1)
+    if c2.start + k == a.pv_shown { return }
+    let got = stream_seg_frame(c2.base.clone(), k.to_u64() / c2.seg, k.to_u64() % c2.seg, c2.w, c2.h)
+    if got is .Some(f) {
+        a.frame = sh.replace_image(a.frame, f.rgba, f.w, f.h)
+        a.pv_shown = c2.start + k
+        a.frame_head = head
+        a.frame_ver = a.ver
+    }
+}
+
+/// Moves `ready` past every small file that has been finished since the last look.
+priv fn pv_advance(c: PvChunk) -> PvChunk needs { std.sys.Fs } {
+    let n = c.ready
+    while n < c.nseg && stream_seg_done(c.base.clone(), n, c.nseg, c.seg, c.frames.to_u64(), c.w, c.h) { n += 1 }
+    PvChunk { ready: n, ..c.clone() }
+}
+
 priv fn refresh_frame(mut a: App, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
     a.want = false
     a.frame_head = a.head
@@ -981,7 +1091,10 @@ pub fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, st
                 let sink = ui.dispatch_prepare(mut scene)
                 let sink2 = on(mut app, move msg, move sink)
                 ui.dispatch_enqueue(mut scene, move sink2)
-                if app.want {
+                if app.playing {
+                    play_step(mut app, mut sh)
+                    scene.invalidate()
+                } else if app.want {
                     refresh_frame(mut app, mut sh)
                     scene.invalidate()
                 }
@@ -998,6 +1111,20 @@ pub fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, st
 }
 
 // ---------------------------------------------------------------- dragging
+
+/// A stretch of the timeline that ffmpeg is drawing to a file of frames while it plays.
+pub struct PvChunk {
+    pub pid: u64
+    pub base: str
+    pub start: i64
+    pub frames: i64
+    pub w: u64
+    pub h: u64
+    pub seg: u64
+    pub nseg: u64
+    /// How many of the small files are finished.
+    pub ready: u64
+}
 
 /// A small picture of an imported file, drawn in the library and on its clips.
 pub struct Thumb {

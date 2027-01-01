@@ -61,7 +61,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 | Area | What it does |
 |---|---|
 | **Library tabs** (left) | **Media**: every imported file is a picture card with its name, type and length. Drag files in from Explorer, press *Import*, or copy files and press **Ctrl+V**. **FX**, **Filters** and **Trans**: pick one to apply it to the selected clip. **Layers**: Title, Colour, Gradient and Adjustment layer (an adjustment layer applies its settings to everything below it). **Export**: the file to write and the Export button. |
-| **Monitor** (centre) | Play, previous and next frame, and the time under the picture. The real picture, drawn by ffmpeg. While the timeline plays, the picture refreshes as fast as ffmpeg can draw it (a few times a second on a simple project, slower with many effects) and the playhead keeps real time, so a slow frame is skipped and the sound stays in step. |
+| **Monitor** (centre) | Play, previous and next frame, and the time under the picture. The real picture, drawn by ffmpeg. While the timeline plays, one ffmpeg draws the next few seconds ahead of the playhead, so the picture keeps the project frame rate (30 frames a second for a 30 fps project). Playback waits about a second at the start to fill that buffer, and the playhead follows the clock, so the sound stays in step. |
 | **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *FX*, *Key* (green screen and masks) and *Sound*. Every number has `-` and `+` steps and a reset button. |
 | **Tools row** | Split, Move, Trim in and out, Delete, and timeline zoom. |
 | **Timeline** | Video tracks (V1, V2, ...) and sound tracks (A1, A2, ...). Each track can be hidden, muted or locked. Tracks higher in the list cover the ones below. |
