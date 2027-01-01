@@ -1,0 +1,196 @@
+namespace snip
+
+/// An engine with one 10 s, 30 fps video (media id 2) already imported.
+priv fn engine_with_video() -> Engine {
+    let e = engine_new()
+    let mid = e.p.id()
+    e.p.media.push(Media {
+        id: mid, path: "a.mp4", name: "a.mp4", kind: MediaKind.Video, dur: 10.0, w: 1920, h: 1080, fps: 30.0,
+        has_audio: true, codec: "", hdr: false, proxy: .None, missing: false,
+    })
+    e
+}
+
+priv fn call(mut e: Engine, name: str, args: str) -> ToolOut {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty } { call_tool(mut e, name, args) }
+}
+
+priv fn parsed(t: str) -> std.json.Value {
+    std.json.Value.parse(t) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+test "get_project lists media, tracks and the playhead" {
+    let e = engine_with_video()
+    let r = call(mut e, "get_project", "{}")
+    assert r.ok
+    let v = parsed(r.text)
+    assert jf(v, "fps") == .Some(30.0)
+    assert jitems(jget(v, "tracks")).len() == 4
+    assert jitems(jget(v, "media")).len() == 1
+}
+
+test "unknown tool and bad arguments are explained" {
+    let e = engine_with_video()
+    let r = call(mut e, "nope", "{}")
+    assert !r.ok
+    let r2 = call(mut e, "add_clip", "{}")
+    assert !r2.ok
+    assert r2.text.contains("media_id")
+    let r3 = call(mut e, "split_clips", "{\"time\":\"soon\"}")
+    assert !r3.ok
+    assert r3.text.contains("number")
+    let r4 = call(mut e, "trim_clip", "{\"id\":1,\"colour\":3}")
+    assert !r4.ok
+    assert r4.text.contains("There is no")
+}
+
+test "add, split, trim and delete are one undo step each" {
+    let e = engine_with_video()
+    let r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    assert r.ok
+    let cid = ji(parsed(r.text), "id") ?? 0
+    assert e.p.tracks[0].clips.len() == 1
+    assert e.p.tracks[0].clips[0].len == 300
+    let s = call(mut e, "split_clips", "{\"time\":4}")
+    assert s.ok
+    assert e.p.tracks[0].clips.len() == 2
+    let t = call(mut e, "trim_clip", "{\"id\":${cid},\"end\":2}")
+    assert t.ok
+    assert e.p.tracks[0].clips[0].len == 60
+    let d = call(mut e, "delete_clips", "{\"ids\":[${cid}]}")
+    assert d.ok
+    assert e.p.tracks[0].clips.len() == 1
+    let u = call(mut e, "undo", "{\"steps\":2}")
+    assert u.ok
+    assert e.p.tracks[0].clips.len() == 2
+    assert e.p.tracks[0].clips[0].len == 120
+    let rd = call(mut e, "redo", "{}")
+    assert rd.ok
+    assert e.p.tracks[0].clips[0].len == 60
+}
+
+test "a failed edit changes nothing" {
+    let e = engine_with_video()
+    let _a = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id},\"start\":1,\"track_id\":${e.p.tracks[0].id}}")
+    assert !r.ok
+    assert r.text.contains("already has clip")
+    assert e.p.tracks[0].clips.len() == 1
+    let bad = call(mut e, "update_clips", "{\"ids\":[9999],\"muted\":true}")
+    assert !bad.ok
+    assert bad.text.contains("There is no clip")
+}
+
+test "titles take presets, styles and animations" {
+    let e = engine_with_video()
+    let r = call(mut e, "add_title", "{\"text\":\"Hello\",\"start\":1,\"duration\":2,\"style\":{\"preset\":\"Neon\",\"size\":200},\"animate_in\":{\"kind\":\"Pop\"}}")
+    assert r.ok
+    let c = e.p.tracks[1].clips[0].clone()
+    assert c.anim_in == Anim.Pop
+    assert c.anim_in_len == 15
+    match c.src {
+        Src.Text { style } => {
+            assert style.text == "Hello"
+            assert style.size == 200.0
+            assert style.shadow == 26.0
+        }
+        _ => assert false
+    }
+    let bad = call(mut e, "add_title", "{\"text\":\"x\",\"start\":0,\"duration\":1,\"style\":{\"preset\":\"Nope\"}}")
+    assert !bad.ok
+    assert bad.text.contains("Choose from")
+}
+
+test "settings, keyframes, looks and transitions" {
+    let e = engine_with_video()
+    let _a = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cid = e.p.tracks[0].clips[0].id
+    let s = call(mut e, "update_clips", "{\"ids\":[${cid}],\"settings\":{\"Scale\":120,\"position x\":-20},\"blend_mode\":\"soft light\",\"fade_in\":0.5}")
+    assert s.ok
+    assert e.p.tracks[0].clips[0].props.v[P_SCALE] == 120.0
+    assert e.p.tracks[0].clips[0].props.v[P_POS_X] == -20.0
+    assert e.p.tracks[0].clips[0].blend == Blend.SoftLight
+    assert e.p.tracks[0].clips[0].fade_in == 15
+    let out = call(mut e, "update_clips", "{\"ids\":[${cid}],\"settings\":{\"Scale\":9000}}")
+    assert !out.ok
+    assert out.text.contains("between")
+    let k = call(mut e, "set_keyframes", "{\"ids\":[${cid}],\"setting\":\"Opacity\",\"keys\":[{\"time\":0,\"value\":0},{\"time\":2,\"value\":100,\"ease\":\"Linear\"}]}")
+    assert k.ok
+    assert e.p.tracks[0].clips[0].props.keyed(P_OPACITY)
+    let l = call(mut e, "apply_look", "{\"ids\":[${cid}],\"name\":\"Noir\"}")
+    assert l.ok
+    assert e.p.tracks[0].clips[0].props.v[P_SATURATION] == -100.0
+    let second = call(mut e, "split_clips", "{\"time\":5}")
+    assert second.ok
+    let right = e.p.tracks[0].clips[1].id
+    let tr = call(mut e, "set_transition", "{\"ids\":[${right}],\"kind\":\"Crossfade\",\"duration\":1}")
+    assert tr.ok
+    assert e.p.tracks[0].clips[1].trans is .Some(_)
+}
+
+test "speed curve keeps the footage" {
+    let e = engine_with_video()
+    let _a = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cid = e.p.tracks[0].clips[0].id
+    let r = call(mut e, "speed_curve", "{\"id\":${cid},\"preset\":\"Hero\"}")
+    assert r.ok
+    assert e.p.tracks[0].clips[0].ramp.len() > 0
+    let off = call(mut e, "speed_curve", "{\"id\":${cid},\"points\":[]}")
+    assert off.ok
+    assert e.p.tracks[0].clips[0].ramp.len() == 0
+}
+
+test "edit_batch refers to earlier results and is all or nothing" {
+    let e = engine_with_video()
+    let steps = "{\"steps\":[{\"tool\":\"add_clip\",\"arguments\":{\"media_id\":${e.p.media[0].id},\"duration\":4}},{\"tool\":\"update_clips\",\"arguments\":{\"ids\":[\"$1\"],\"muted\":true}},{\"tool\":\"split_clips\",\"arguments\":{\"time\":2}}]}"
+    let r = call(mut e, "edit_batch", steps)
+    assert r.ok
+    assert e.p.tracks[0].clips.len() == 2
+    assert e.p.tracks[0].clips[0].muted
+    let u = call(mut e, "undo", "{}")
+    assert u.ok
+    assert e.p.tracks[0].clips.len() == 0
+    let bad = "{\"steps\":[{\"tool\":\"add_clip\",\"arguments\":{\"media_id\":${e.p.media[0].id}}},{\"tool\":\"update_clips\",\"arguments\":{\"ids\":[12345]}}]}"
+    let rb = call(mut e, "edit_batch", bad)
+    assert !rb.ok
+    assert rb.text.contains("Nothing was changed")
+    assert e.p.tracks[0].clips.len() == 0
+}
+
+test "locked tracks refuse edits" {
+    let e = engine_with_video()
+    let _a = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cid = e.p.tracks[0].clips[0].id
+    let tid = e.p.tracks[0].id
+    let l = call(mut e, "update_track", "{\"track_id\":${tid},\"locked\":true}")
+    assert l.ok
+    let r = call(mut e, "delete_clips", "{\"ids\":[${cid}]}")
+    assert !r.ok
+    assert r.text.contains("locked")
+}
+
+test "list_options gives sections and rejects unknown ones" {
+    let e = engine_with_video()
+    let r = call(mut e, "list_options", "{\"only\":\"transitions\"}")
+    assert r.ok
+    assert jitems(jget(parsed(r.text), "transitions")).len() == 28
+    let bad = call(mut e, "list_options", "{\"only\":\"nope\"}")
+    assert !bad.ok
+}
+
+test "captions, markers and project settings" {
+    let e = engine_with_video()
+    let c = call(mut e, "add_captions", "{\"captions\":[{\"start\":1,\"end\":2,\"text\":\"one\"},{\"start\":2,\"end\":3,\"text\":\"two\"}]}")
+    assert c.ok
+    let m = call(mut e, "set_markers", "{\"add\":[{\"time\":1.5,\"name\":\"beat\"}]}")
+    assert m.ok
+    assert e.p.markers.len() == 1
+    let s = call(mut e, "set_project", "{\"width\":1280,\"height\":721,\"fps\":60}")
+    assert s.ok
+    assert e.p.w == 1280
+    assert e.p.h == 722
+    assert e.p.fps_num == 60
+    let w = write_srt(e.p)
+    assert w.contains("one")
+    assert w.contains("00:00:01,000 --> 00:00:02,000") || w.contains("00:00:02,000 --> 00:00:04,000")
+}

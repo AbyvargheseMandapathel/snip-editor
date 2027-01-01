@@ -1,0 +1,354 @@
+/// The list of AI tools (name, description, input schema) and the argument checker that turns
+/// mistakes into messages an AI can act on.
+namespace snip
+
+/// What a tool does to the world.
+@derive(Eq, Show, Copy)
+pub enum ToolKind {
+    /// Changes nothing.
+    Read
+    /// Changes the project; one undo step.
+    Edit
+    /// Writes files or controls the app.
+    App
+}
+
+/// One tool as listed to the AI.
+pub struct ToolDef {
+    pub name: str
+    pub title: str
+    pub about: str
+    pub schema: str
+    pub kind: ToolKind
+}
+
+priv fn ty(t: str, d: str) -> str {
+    if d.is_empty() { jobj([("type", jq(t))]) } else { jobj([("type", jq(t)), ("description", jq(d))]) }
+}
+priv fn sn(d: str) -> str { ty("number", d) }
+priv fn ss(d: str) -> str { ty("string", d) }
+priv fn sb(d: str) -> str { ty("boolean", d) }
+priv fn si(d: str) -> str { ty("integer", d) }
+
+priv fn quoted(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len() { out.push(jq(names[i])) }
+    out
+}
+
+priv fn sobj(props: Vec<(str, str)>, need: Vec<str>) -> str {
+    jobj([("type", jq("object")), ("properties", jobj(props)), ("required", jarr(quoted(need))), ("additionalProperties", "false")])
+}
+
+priv fn sids() -> str {
+    jobj([("type", jq("array")), ("items", jobj([("type", jq("integer"))])), ("minItems", "1"), ("description", jq("Clip ids from get_project"))])
+}
+
+priv fn senum(t: str, names: Vec<str>, d: str) -> str {
+    jobj([("type", jq(t)), ("enum", jarr(quoted(names))), ("description", jq(d))])
+}
+
+priv fn sarr(items: str, extra: Vec<(str, str)>) -> str {
+    let pairs: Vec<(str, str)> = [("type", jq("array")), ("items", items.clone())]
+    for i in 0..extra.len() { pairs.push((extra[i].0.clone(), extra[i].1.clone())) }
+    jobj(pairs)
+}
+
+priv fn sstyle() -> str {
+    jobj([
+        ("type", jq("object")), ("additionalProperties", "false"),
+        ("description", jq("Look of the text. Start from a preset and change single things. Colours are #RRGGBB or #RRGGBBAA. Sizes are for a 1080-pixel-high picture.")),
+        ("properties", jobj([
+            ("preset", ss("Plain, Outline, Headline, Shorts, Sunset, Ice, Neon, Script, Label, Lower third, Caption or Caption box")),
+            ("font", ss("Installed font name; empty for automatic")), ("size", sn("16 to 400")), ("bold", sb("")), ("italic", sb("")),
+            ("align", ss("Left, Centre or Right")), ("color", ss("Text colour")),
+            ("color2", ss("Second colour for a blend from top to bottom; empty for none")),
+            ("line_height", sn("0.7 to 2.5")), ("letter_spacing", sn("-10 to 40")), ("outline", sn("0 to 40")),
+            ("outline_color", ss("")), ("shadow", sn("Softness, 0 to 60")), ("shadow_distance", sn("0 to 40")), ("shadow_color", ss("")),
+            ("box_color", ss("Box behind the text; empty for none")), ("box_padding", sn("0 to 100")), ("box_roundness", sn("0 to 100")),
+            ("wrap_width", sn("Percent of the picture width, 20 to 100")),
+        ])),
+    ])
+}
+
+priv fn ssettings() -> str {
+    jobj([
+        ("type", jq("object")), ("additionalProperties", jobj([("type", jq("number"))])),
+        ("description", jq("Settings by name, such as {\"Scale\": 120, \"Position X\": -20, \"Opacity\": 80, \"Exposure\": 10, \"Volume\": 50}. list_options gives every name with its range. A fixed value replaces keyframes of that setting.")),
+    ])
+}
+
+priv fn sanim(d: str) -> str {
+    jobj([
+        ("type", jq("object")), ("additionalProperties", "false"), ("required", jarr([jq("kind")])), ("description", jq(d)),
+        ("properties", jobj([("kind", ss("Animation name from list_options, or None")), ("duration", sn("Seconds, 0.1 to 3"))])),
+    ])
+}
+
+priv fn def(name: str, title: str, kind: ToolKind, about: str, schema: str) -> ToolDef {
+    ToolDef { name: name.clone(), title: title.clone(), about: about.clone(), schema: schema.clone(), kind }
+}
+
+/// Every tool this build serves.
+pub fn tool_defs() -> Vec<ToolDef> {
+    [
+        def("get_project", "Read the project", ToolKind.Read,
+            "Everything on the timeline: picture size, frame rate, media files, tracks, clips with their times and changed settings, markers, playhead and selection. Times are seconds. Call this first, and again when the person may have edited by hand.",
+            sobj([], [])),
+        def("list_options", "List names and ranges", ToolKind.Read,
+            "Every setting with its range, and the names of filters, effects, transitions, blend modes, masks, animations, easings, speed curves, voices and title presets.",
+            sobj([("only", ss("One section, for a shorter answer: settings, filters, effects, transitions, blend_modes, masks, empty_area, animations, loop_animations, easings, speed_curves, voices or title_presets"))], [])),
+        def("import_media", "Import files", ToolKind.App,
+            "Adds video, picture, sound or .srt subtitle files to the project by full path. Files are used where they are and never changed. Returns their media ids. This build cannot read video or sound files itself: give each one's duration (and size and frame rate for video) in info, keyed by path. Pictures are measured automatically.",
+            sobj([
+                ("paths", sarr(ss(""), [("minItems", "1"), ("description", jq("Full paths"))])),
+                ("info", jobj([("type", jq("object")), ("description", jq("Facts about files that cannot be read here, keyed by path")), ("additionalProperties", jobj([
+                    ("type", jq("object")), ("additionalProperties", "false"),
+                    ("properties", jobj([("duration", sn("Seconds")), ("width", si("")), ("height", si("")), ("fps", sn("")), ("has_audio", sb(""))])),
+                ]))])),
+            ], ["paths"])),
+        def("add_clip", "Add a clip", ToolKind.Edit,
+            "Puts an imported file on the timeline. Without start, video and pictures go after the last clip of the main track and sound starts at 0.",
+            sobj([
+                ("media_id", si("")), ("start", sn("Seconds on the timeline")), ("source_start", sn("First second of the file to use")),
+                ("source_end", sn("Last second of the file to use")), ("duration", sn("Seconds to show a picture, or to use of a file")),
+                ("track_id", si("Left out: the first track with room. Higher video tracks cover lower ones.")),
+                ("insert", sb("Push later clips on that track aside instead of needing free room")), ("settings", ssettings()),
+            ], ["media_id"])),
+        def("add_title", "Add a title", ToolKind.Edit,
+            "Adds text on top of the picture. Malayalam, Hindi, Arabic and other scripts work.",
+            sobj([
+                ("text", ss("May contain line breaks")), ("start", sn("Seconds")), ("duration", sn("Seconds")), ("style", sstyle()),
+                ("x", sn("Percent of the width from the centre, -50 to 50")), ("y", sn("Percent of the height from the centre, -50 (top) to 50 (bottom)")),
+                ("track_id", si("")), ("insert", sb("")),
+                ("animate_in", sanim("How it appears")), ("animate_out", sanim("How it leaves")),
+            ], ["text", "start", "duration"])),
+        def("add_captions", "Add captions", ToolKind.Edit, "Adds many subtitles at once on their own track.",
+            sobj([
+                ("captions", sarr(jobj([
+                    ("type", jq("object")), ("additionalProperties", "false"), ("required", jarr([jq("start"), jq("end"), jq("text")])),
+                    ("properties", jobj([("start", sn("Seconds")), ("end", sn("Seconds")), ("text", ss(""))])),
+                ]), [("minItems", "1")])),
+                ("style", sstyle()),
+            ], ["captions"])),
+        def("add_shape", "Add a colour or adjustment layer", ToolKind.Edit,
+            "Adds a plain colour, a colour blend, or an adjustment layer whose colour settings and effects change everything below it.",
+            sobj([
+                ("kind", senum("string", ["colour", "gradient", "adjustment"], "")), ("color", ss("#RRGGBB")), ("color2", ss("#RRGGBB, for a gradient")),
+                ("start", sn("Seconds")), ("duration", sn("Seconds")), ("track_id", si("")), ("insert", sb("")), ("settings", ssettings()),
+            ], ["kind", "start", "duration"])),
+        def("update_clips", "Change clips", ToolKind.Edit,
+            "Changes clips: picture and sound settings, place, blend mode, mask, fades, speed, text, animations. Give only what should change.",
+            sobj([
+                ("ids", sids()), ("settings", ssettings()), ("name", ss("")), ("start", sn("New start in seconds (one clip only)")),
+                ("track_id", si("Move to this track (one clip only)")), ("insert", sb("When moving, push other clips aside")),
+                ("speed", sn("0.1 to 10; the length follows")),
+                ("slow_motion", senum("string", ["smooth", "blend", "off"], "How missing pictures are made when slowed down. smooth follows the motion.")),
+                ("blend_mode", ss("")), ("mask", ss("None, or a shape")), ("mask_invert", sb("")), ("flip_horizontal", sb("")), ("flip_vertical", sb("")),
+                ("fill_frame", sb("true fills the picture, false shows the whole clip")),
+                ("empty_area", ss("None, Blur or another choice from list_options")),
+                ("green_screen", ss("Colour to remove as #RRGGBB; empty turns it off")),
+                ("fade_in", sn("Seconds")), ("fade_out", sn("Seconds")), ("muted", sb("")), ("hidden", sb("Keeps the clip but does not show or play it")),
+                ("text", ss("New words, for titles")), ("style", sstyle()), ("animate_in", sanim("How it appears")), ("animate_out", sanim("How it leaves")),
+                ("loop_animation", ss("None, or a movement that repeats")), ("voice", ss("Voice changer")),
+                ("keep_pitch", sb("Keep voices natural when the speed changes")), ("noise_removal", sn("0 to 100")),
+                ("clear_voice", sb("")), ("even_loudness", sb("")), ("bass", sn("-18 to 18 dB")), ("treble", sn("-18 to 18 dB")),
+            ], ["ids"])),
+        def("trim_clip", "Trim a clip", ToolKind.Edit,
+            "Moves the left or right edge of a clip to a new time. The footage stays in place, so less or more of it shows. Returns what was possible.",
+            sobj([("id", si("")), ("start", sn("New left edge in seconds")), ("end", sn("New right edge in seconds")), ("close_gap", sb("Later clips on the track move along"))], ["id"])),
+        def("split_clips", "Split", ToolKind.Edit, "Cuts clips in two at a time. Without ids, every clip under that time is cut.",
+            sobj([("time", sn("Seconds")), ("ids", sids())], ["time"])),
+        def("delete_clips", "Delete clips", ToolKind.Edit, "Removes clips from the timeline. Media files are not touched.",
+            sobj([("ids", sids()), ("close_gap", sb("Move later clips left. Default true"))], ["ids"])),
+        def("set_keyframes", "Animate a setting", ToolKind.Edit,
+            "Makes a setting change over time. Times are seconds from the start of the clip. An empty list removes the animation.",
+            sobj([
+                ("ids", sids()), ("setting", ss("Name from list_options, such as Scale or Position X")),
+                ("keys", sarr(jobj([
+                    ("type", jq("object")), ("additionalProperties", "false"), ("required", jarr([jq("time"), jq("value")])),
+                    ("properties", jobj([
+                        ("time", sn("Seconds from the start of the clip")), ("value", sn("")),
+                        ("ease", ss("Movement to the next key: Smooth (default), Linear, Ease in, Ease out, Hold, Overshoot, Bounce or Elastic")),
+                    ])),
+                ]), [])),
+                ("keep_others", sb("Add to the existing keyframes instead of replacing them")),
+            ], ["ids", "setting", "keys"])),
+        def("speed_curve", "Speed ramp", ToolKind.Edit,
+            "Speeds a clip up and slows it down smoothly within the clip. It keeps the same footage, so its length changes and later clips follow. Use a preset or your own points; an empty list of points removes the curve.",
+            sobj([
+                ("id", si("")), ("preset", ss("Slow middle, Hero, Bullet, Speed up, Slow down, Fast start, Fast end or Montage")),
+                ("points", sarr(jobj([
+                    ("type", jq("object")), ("additionalProperties", "false"), ("required", jarr([jq("at"), jq("speed")])),
+                    ("properties", jobj([("at", sn("Place in the clip, 0 (start) to 1 (end)")), ("speed", sn("0.1 to 10, 1 is normal"))])),
+                ]), [])),
+            ], ["id"])),
+        def("apply_look", "Apply a filter or effect", ToolKind.Edit,
+            "Applies a ready-made colour filter or effect by name. A new filter replaces the old one; effects add up.",
+            sobj([("ids", sids()), ("name", ss("Filter or effect name from list_options; None clears the filter")), ("strength", sn("0 to 1, default 1"))], ["ids", "name"])),
+        def("set_transition", "Transition", ToolKind.Edit, "Sets the transition between a clip and the one just before it on the same track.",
+            sobj([("ids", sids()), ("kind", ss("Name from list_options, or None to remove it")), ("duration", sn("Seconds, default 0.7"))], ["ids", "kind"])),
+        def("set_markers", "Markers", ToolKind.Edit, "Adds named markers, or clears them all first.",
+            sobj([
+                ("add", sarr(jobj([
+                    ("type", jq("object")), ("additionalProperties", "false"), ("required", jarr([jq("time")])),
+                    ("properties", jobj([("time", sn("Seconds")), ("name", ss(""))])),
+                ]), [])),
+                ("clear", sb("Remove all existing markers first")),
+            ], [])),
+        def("set_project", "Project settings", ToolKind.Edit, "Changes picture size, frame rate, background colour or the part to export.",
+            sobj([
+                ("width", si("16 to 7680")), ("height", si("16 to 7680")), ("fps", sn("Such as 24, 25, 29.97, 30, 50 or 60")),
+                ("background", ss("#RRGGBB")), ("range_start", sn("Seconds")), ("range_end", sn("Seconds")), ("clear_range", sb("")),
+            ], [])),
+        def("update_track", "Tracks", ToolKind.Edit, "Adds a track, or renames, mutes, hides, locks or sets the volume of one.",
+            sobj([
+                ("track_id", si("Left out: a new track is added")), ("kind", senum("string", ["video", "sound"], "For a new track")),
+                ("name", ss("")), ("muted", sb("")), ("hidden", sb("")), ("locked", sb("")), ("volume", sn("Percent, 0 to 200")),
+            ], [])),
+        def("edit_batch", "Several edits at once", ToolKind.Edit,
+            "Runs editing tools in order as one undo step. If one fails, nothing changes. In later steps, \"$1\" stands for the new clip id made by step 1, \"$2\" by step 2, and so on.",
+            sobj([
+                ("steps", sarr(jobj([
+                    ("type", jq("object")), ("additionalProperties", "false"), ("required", jarr([jq("tool"), jq("arguments")])),
+                    ("properties", jobj([("tool", ss("Name of an editing tool")), ("arguments", jobj([("type", jq("object"))]))])),
+                ]), [("minItems", "1"), ("maxItems", "200")])),
+            ], ["steps"])),
+        def("playhead", "Playhead and selection", ToolKind.App, "Moves the playhead or selects clips, so the person sees what you mean.",
+            sobj([("time", sn("Seconds")), ("select", sarr(jobj([("type", jq("integer"))]), []))], [])),
+        def("undo", "Undo", ToolKind.App, "Takes back the last steps. The person's own steps are in the same list.",
+            sobj([("steps", jobj([("type", jq("integer")), ("minimum", "1"), ("maximum", "100")]))], [])),
+        def("redo", "Redo", ToolKind.App, "Brings back steps that were undone.",
+            sobj([("steps", jobj([("type", jq("integer")), ("minimum", "1"), ("maximum", "100")]))], [])),
+        def("project_file", "Save, open or start a project", ToolKind.App,
+            "Saves the project, opens one, or starts an empty one. Unsaved work is never thrown away unless discard_changes is true; ask the person first.",
+            sobj([
+                ("action", senum("string", ["save", "open", "new"], "")),
+                ("path", ss("Full path ending in .snip. Needed to open, and for the first save")),
+                ("overwrite", sb("Allow saving over another existing file")), ("discard_changes", sb("Allow losing unsaved work")),
+            ], ["action"])),
+        def("export", "Export the video", ToolKind.App,
+            "Renders the timeline to a file with ffmpeg, in the background. mp4, mov, mkv, webm, gif, or a sound-only file (mp3, wav, m4a, flac, ogg). Poll get_status for progress.",
+            sobj([
+                ("output", ss("Full path of the file to write; the extension picks the format")),
+                ("start", sn("Seconds; default the start of the marked range or the timeline")), ("end", sn("Seconds")),
+                ("width", si("Picture width in pixels; default the project width")),
+                ("quality", senum("string", ["low", "medium", "high"], "Default high")),
+            ], ["output"])),
+        def("get_status", "Export progress", ToolKind.Read, "Whether ffmpeg is available and how far the last export is.", sobj([], [])),
+        def("cancel_export", "Cancel the export", ToolKind.App, "Stops the running export.", sobj([], [])),
+        def("preview_frame", "Draw one frame", ToolKind.App,
+            "Renders the timeline at one moment to a PNG file and returns its path, so the result can be checked.",
+            sobj([("time", sn("Seconds; default the playhead")), ("width", si("Pixels, default 960")), ("output", ss("PNG path; default a temporary file"))], [])),
+        def("remove_silence", "Remove quiet parts", ToolKind.Edit,
+            "Cuts the quiet stretches out of a clip with sound and closes the gaps.",
+            sobj([("clip_id", si("")), ("threshold_db", sn("Level under which it counts as quiet, default -35")), ("min_silence", sn("Shortest quiet stretch in seconds, default 0.4")), ("padding", sn("Seconds kept around speech, default 0.08"))], ["clip_id"])),
+        def("mark_beats", "Mark the beats", ToolKind.Edit,
+            "Finds the beats of a clip's sound and puts a marker on each.",
+            sobj([("clip_id", si("")), ("sensitivity", sn("0.05 to 1, default 0.5")), ("replace", sb("Remove the existing markers first"))], ["clip_id"])),
+        def("detect_scenes", "Find scene changes", ToolKind.Edit,
+            "Finds where the picture of a video clip changes a lot. Can list them, mark them or cut the clip there.",
+            sobj([("clip_id", si("")), ("sensitivity", sn("0.05 to 0.95, default 0.5")), ("action", senum("string", ["list", "markers", "split"], "Default list"))], ["clip_id"])),
+        def("reverse_clip", "Play a clip backwards", ToolKind.Edit,
+            "Writes a reversed copy of the clip's part of the file next to the original and switches the clip to it.",
+            sobj([("clip_id", si(""))], ["clip_id"])),
+    ]
+}
+
+// ---------------------------------------------------------------- checking what the AI sent
+
+priv fn short(v: std.json.Value) -> str {
+    let s = v.encode()
+    if s.len() > 60 { "${s[0..60]}…" } else { s }
+}
+
+priv fn val_is_int(v: std.json.Value) -> bool {
+    let x = v.as_f64() ?? { return false }
+    x == std.f64.floor(x)
+}
+
+/// Checks arguments against a schema and explains mistakes in words an AI can act on.
+pub fn check_args(v: std.json.Value, s: std.json.Value, at: str) -> Option<str> {
+    let t = js(s, "type") ?? ""
+    let here = if at.is_empty() { "The arguments" } else { "\"$at\"" }
+    let ok = match t {
+        "object" => v.is_object()
+        "array" => v.is_array()
+        "string" => v.is_str()
+        "number" => v.is_number()
+        "integer" => v.is_number() && val_is_int(v)
+        "boolean" => v.is_bool()
+        _ => true
+    }
+    if !ok {
+        let art = if t == "object" || t == "array" || t == "integer" { "an" } else { "a" }
+        return .Some("$here must be $art $t, but it is ${short(v)}")
+    }
+    let en = jget(s, "enum")
+    if en.is_array() {
+        let found = false
+        let names: Vec<str> = []
+        let items = jitems(en)
+        for i in 0..items.len() {
+            let n = items[i].as_str() ?? ""
+            names.push(n.clone())
+            if v.as_str() is .Some(x) { if x == n { found = true } }
+        }
+        if !found { return .Some("$here must be one of ${std.text.join(names, ", ")}") }
+    }
+    if v.is_object() {
+        let props = jget(s, "properties")
+        let req = jitems(jget(s, "required"))
+        for i in 0..req.len() {
+            let r = req[i].as_str() ?? ""
+            if v.get_view(r) is .None { return .Some("$here needs \"$r\"") }
+        }
+        match v {
+            std.json.Value.Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    let name = if at.is_empty() { k.clone() } else { "$at.$k" }
+                    let sub = jget(props, k)
+                    let extra = jget(s, "additionalProperties")
+                    if !sub.is_null() {
+                        if check_args(values[i].clone(), sub, name) is .Some(e) { return .Some(e) }
+                    } else if extra.is_object() {
+                        if check_args(values[i].clone(), extra, name) is .Some(e) { return .Some(e) }
+                    } else if jb(s, "additionalProperties") is .Some(false) {
+                        let known: Vec<str> = []
+                        match props {
+                            std.json.Value.Object { keys: pk, .. } => { for j in 0..pk.len() { known.push(pk[j].clone()) } }
+                            _ => ()
+                        }
+                        return .Some("There is no \"$name\". Use: ${std.text.join(known, ", ")}")
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if v.is_array() {
+        let n = v.len()
+        if jf(s, "minItems") is .Some(m) {
+            if n.to_f64() < m { return .Some("$here is empty") }
+        }
+        if jf(s, "maxItems") is .Some(m) {
+            if n.to_f64() > m { return .Some("$here has too many entries (at most ${jn(m)})") }
+        }
+        let items = jitems(v)
+        let item_schema = jget(s, "items")
+        for i in 0..items.len() {
+            if check_args(items[i].clone(), item_schema.clone(), "$at[$i]") is .Some(e) { return .Some(e) }
+        }
+    }
+    if v.is_number() {
+        let x = v.as_f64() ?? 0.0
+        if jf(s, "minimum") is .Some(m) {
+            if x < m { return .Some("$here must be at least ${jn(m)}") }
+        }
+        if jf(s, "maximum") is .Some(m) {
+            if x > m { return .Some("$here must be at most ${jn(m)}") }
+        }
+    }
+    .None
+}

@@ -1,0 +1,179 @@
+/// Media backend: probing, silence, scene and beat detection, reversing and exporting are done by
+/// the `ffmpeg` and `ffprobe` programs, run as child processes. Snip itself never holds a frame
+/// or a sample, so its own memory stays small.
+namespace snip
+
+/// What a finished child process said.
+pub struct Ran {
+    pub code: i64
+    pub out: str
+    pub err: str
+}
+
+priv fn exit_of(s: std.sys.Exit) -> i64 {
+    match s {
+        std.sys.Exit.Code { code } => code.to_i64()
+        _ => -1
+    }
+}
+
+/// Runs `prog` with `args` and waits. A program that cannot start answers code 127.
+pub fn run_prog(prog: str, args: Vec<str>) -> Ran needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    try {
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        Ran { code: exit_of(o.status), out: o.stdout.clone(), err: o.stderr.clone() }
+    } catch {
+        std.sys.IoError { .. } => Ran { code: 127, out: "", err: "could not start $prog" }
+    }
+}
+
+/// True when ffmpeg can be started.
+pub fn ffmpeg_ready() -> bool needs { std.sys.Process } {
+    run_prog("ffmpeg", ["-hide_banner", "-version"]).code == 0
+}
+
+/// What a media file holds.
+pub struct Probe {
+    pub dur: f64
+    pub w: u32
+    pub h: u32
+    pub fps: f64
+    pub has_audio: bool
+    pub has_video: bool
+    pub codec: str
+}
+
+priv fn rate_of(s: str) -> f64 {
+    let parts = s.split("/")
+    if parts.len() == 2 {
+        let a = std.num.parse_f64(parts[0]) ?? 0.0
+        let b = std.num.parse_f64(parts[1]) ?? 1.0
+        if b > 0.0 { return a / b }
+    }
+    std.num.parse_f64(s) ?? 0.0
+}
+
+/// Reads a file's length, size, frame rate and streams with ffprobe.
+pub fn probe(path: str) -> Option<Probe> needs { std.sys.Process } {
+    let r = run_prog("ffprobe", ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path.clone()])
+    if r.code != 0 { return .None }
+    let v = std.json.Value.parse(r.out) catch { std.json.Bad { .. } => return .None }
+    let streams = jitems(jget(v, "streams"))
+    let pr = Probe { dur: 0.0, w: 0, h: 0, fps: 0.0, has_audio: false, has_video: false, codec: "" }
+    for i in 0..streams.len() {
+        let kind = js(streams[i], "codec_type") ?? ""
+        if kind == "video" && !pr.has_video {
+            pr.has_video = true
+            pr.w = (jf(streams[i], "width") ?? 0.0).to_u32()
+            pr.h = (jf(streams[i], "height") ?? 0.0).to_u32()
+            pr.fps = rate_of(js(streams[i], "avg_frame_rate") ?? js(streams[i], "r_frame_rate") ?? "0")
+            pr.codec = (js(streams[i], "codec_name") ?? "").clone()
+            let sd = std.num.parse_f64(js(streams[i], "duration") ?? "0") ?? 0.0
+            if sd > pr.dur { pr.dur = sd }
+        }
+        if kind == "audio" {
+            pr.has_audio = true
+            if !pr.has_video && pr.codec == "" { pr.codec = (js(streams[i], "codec_name") ?? "").clone() }
+        }
+    }
+    let fd = std.num.parse_f64(js(jget(v, "format"), "duration") ?? "0") ?? 0.0
+    if fd > pr.dur { pr.dur = fd }
+    if pr.fps <= 0.0 { pr.fps = 30.0 }
+    .Some(pr)
+}
+
+// ---------------------------------------------------------------- analysis
+
+priv fn after(line: str, key: str) -> Option<f64> {
+    let pr = line.split_once(key) catch { std.NotFound => return .None }
+    let words = pr.after.split_whitespace()
+    if words.len() == 0 { return .None }
+    .Some(std.num.parse_f64(words[0]) ?? { return .None })
+}
+
+/// Quiet stretches (start, end) of the sound in `path`, between `from` and `to` source seconds.
+/// `db` is the level under which sound counts as quiet (such as -35) and `min` the shortest
+/// quiet stretch worth reporting.
+pub fn find_silence(path: str, from: f64, to: f64, db: f64, min: f64) -> Vec<(f64, f64)> needs { std.sys.Process } {
+    let out: Vec<(f64, f64)> = []
+    let r = run_prog("ffmpeg", ["-hide_banner", "-nostats", "-ss", jn(from), "-t", jn(to - from), "-i", path.clone(), "-vn",
+        "-af", "silencedetect=noise=${jn(db)}dB:d=${jn(min)}", "-f", "null", "-"])
+    let open: Option<f64> = .None
+    let lines = r.err.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if l.contains("silence_start:") {
+            open = after(l, "silence_start:")
+        } else if l.contains("silence_end:") {
+            let e = after(l, "silence_end:") ?? (to - from)
+            let s = open ?? 0.0
+            out.push((s + from, e + from))
+            open = .None
+        }
+    }
+    if open is .Some(s) { out.push((s + from, to)) }
+    out
+}
+
+/// Moments in `path` where the picture changes a lot, as source seconds.
+pub fn find_scenes(path: str, from: f64, to: f64, sens: f64) -> Vec<f64> needs { std.sys.Process } {
+    let out: Vec<f64> = []
+    let thr = 1.0 - std.f64.clamp(sens, 0.05, 0.95)
+    let cut = 0.6 * thr
+    let r = run_prog("ffmpeg", ["-hide_banner", "-nostats", "-ss", jn(from), "-t", jn(to - from), "-i", path.clone(), "-an",
+        "-vf", "select='gt(scene,${jn(cut)})',metadata=print:file=-", "-f", "null", "-"])
+    let lines = r.out.lines()
+    for i in 0..lines.len() {
+        if lines[i].contains("pts_time:") {
+            if after(lines[i], "pts_time:") is .Some(t) { out.push(t + from) }
+        }
+    }
+    out
+}
+
+/// Beat times (source seconds) found from loudness jumps in `path`.
+pub fn find_beats(path: str, from: f64, to: f64, sens: f64) -> Vec<f64> needs { std.sys.Process } {
+    let out: Vec<f64> = []
+    let win: u64 = 441
+    let r = run_prog("ffmpeg", ["-hide_banner", "-nostats", "-ss", jn(from), "-t", jn(to - from), "-i", path.clone(), "-vn", "-ac", "1", "-ar", "22050",
+        "-af", "asetnsamples=n=441,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-", "-f", "null", "-"])
+    let levels: Vec<f64> = []
+    let times: Vec<f64> = []
+    let lines = r.out.lines()
+    let t = 0.0
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if l.contains("pts_time:") {
+            t = after(l, "pts_time:") ?? t
+        } else if l.contains("RMS_level=") {
+            let raw = (l.split_once("=") catch { std.NotFound => return out }).after.trim()
+            let db = if raw == "-inf" { -90.0 } else { std.num.parse_f64(raw) ?? -90.0 }
+            levels.push(std.f64.pow(10.0, db / 20.0))
+            times.push(t)
+        }
+    }
+    let n = levels.len()
+    if n < 8 { return out }
+    let keep = 0.0
+    let span: u64 = 20
+    let last = -10.0
+    let k = std.f64.clamp(sens, 0.05, 1.0)
+    for i in 1..n {
+        let lo = if i > span { i - span } else { 0 }
+        let sum = 0.0
+        for j in lo..i { sum += levels[j] }
+        let avg = sum / (i - lo).to_f64()
+        let rise = levels[i] - levels[i - 1]
+        if levels[i] > avg * (1.0 + 1.6 * (1.05 - k)) && rise > 0.0 && levels[i] > 0.01 && times[i] - last > 0.25 {
+            out.push(times[i] + from)
+            last = times[i]
+        }
+    }
+    keep = win.to_f64()
+    let _k = keep
+    out
+}

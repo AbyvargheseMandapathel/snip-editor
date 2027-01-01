@@ -1,0 +1,145 @@
+namespace snip
+
+priv fn close(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+
+/// A project with one 10 s, 30 fps clip at frame 0. Returns (project, clip id).
+priv fn proj() -> (Project, u64) {
+    let p = project_new()
+    let mid = p.id()
+    p.media.push(Media {
+        id: mid, path: "a.mp4", name: "a", kind: MediaKind.Video, dur: 10.0, w: 1920, h: 1080, fps: 30.0,
+        has_audio: true, codec: "", hdr: false, proxy: .None, missing: false,
+    })
+    let c = p.make_clip(mid, 0) ?? { return (p, 0) }
+    let id = p.insert(0, c)
+    (p, id)
+}
+
+priv fn clip_of(p: Project, id: u64) -> Clip { p.clip(id) ?? clip_new(0, "missing", Src.Adjust, 0, 1) }
+
+test "new project has four tracks, video first" {
+    let p = project_new()
+    assert p.tracks.len() == 4
+    assert p.tracks[0].kind == TrackKind.Video
+    assert p.tracks[3].kind == TrackKind.Audio
+    assert p.tracks[1].name == "V2"
+    assert p.tracks[2].name == "A1"
+}
+
+test "split keeps source continuous" {
+    let (p, id) = proj()
+    p.tracks[0].clips[0].speed = 2.0
+    p.tracks[0].clips[0].len = 150
+    p.tracks[0].clips[0].props.set_key(P_SCALE, 0, 100.0)
+    p.tracks[0].clips[0].props.set_key(P_SCALE, 100, 200.0)
+    let v = clip_of(p, id).props.at(P_SCALE, 60.0)
+    let b = p.split(id, 60) ?? { return }
+    assert clip_of(p, id).len == 60
+    assert clip_of(p, b).len == 90
+    assert close(clip_of(p, b).in_s, 4.0, 1e-9)
+    assert close(clip_of(p, b).props.at(P_SCALE, 0.0), v, 1e-3)
+    assert close(clip_of(p, id).props.at(P_SCALE, 60.0), v, 1e-3)
+    assert close(clip_of(p, b).props.at(P_SCALE, 40.0), 200.0, 1e-3)
+}
+
+test "ripple delete and trim" {
+    let (p, id) = proj()
+    let b = p.split(id, 100) ?? { return }
+    let c = p.split(b, 200) ?? { return }
+    p.remove([b], true)
+    assert clip_of(p, c).start == 100
+    p.trim_end(id, -50, true)
+    assert clip_of(p, c).start == 50
+    p.trim_start(c, 30, true)
+    assert clip_of(p, c).start == 50
+    assert clip_of(p, c).len == 70
+    assert close(clip_of(p, c).in_s, 230.0 / 30.0, 1e-6)
+    p.trim_start(c, -10000, true)
+    assert clip_of(p, c).in_s == 0.0
+    p.trim_end(c, 10000, true)
+    assert clip_of(p, c).len == 300
+}
+
+test "trim cannot overlap" {
+    let (p, id) = proj()
+    let b = p.split(id, 100) ?? { return }
+    p.trim_start(b, -40, false)
+    assert clip_of(p, b).start == 100
+    p.trim_end(id, 40, false)
+    assert clip_of(p, id).len == 100
+}
+
+test "speed moves followers" {
+    let (p, id) = proj()
+    let b = p.split(id, 100) ?? { return }
+    p.set_speed(id, 0.5)
+    assert clip_of(p, b).start == 200
+    p.set_speed(id, 2.0)
+    assert clip_of(p, b).start == 50
+    assert p.max_len(clip_of(p, b)) is .Some(200)
+}
+
+test "ramps keep footage and cut cleanly" {
+    let presets = ramp_presets()
+    let bases: Vec<f64> = [1.0, 0.5]
+    for pi in 0..presets.len() {
+        for bi in 0..bases.len() {
+            let (p, id) = proj()
+            p.set_speed(id, bases[bi])
+            p.set_ramp(id, presets[pi].pts)
+            let c = clip_of(p, id)
+            assert close(c.src_len(30.0), 10.0, 0.12)
+            let probes: Vec<f64> = [0.0, 7.0, c.len.to_f64() * 0.4, c.len.to_f64() - 1.0]
+            for k in 0..probes.len() { assert close(c.unspan(c.span(probes[k])), probes[k], 1e-3) }
+            let cut = c.len * 2 / 5
+            let bid = p.split(id, cut) ?? { return }
+            let a = clip_of(p, id)
+            let b = clip_of(p, bid)
+            let frames: Vec<i64> = [cut, cut + 9, c.len - 2]
+            for k in 0..frames.len() {
+                let f = frames[k].to_f64()
+                assert close(b.src_time(f, 30.0), c.src_time(f, 30.0), 1e-9)
+            }
+            assert close(a.src_time(cut.to_f64(), 30.0), b.in_s, 1e-9)
+            p.trim_start(bid, 11, false)
+            let t1 = clip_of(p, bid)
+            assert close(t1.src_time((cut + 30).to_f64(), 30.0), c.src_time((cut + 30).to_f64(), 30.0), 1e-9)
+            p.trim_start(bid, -5, false)
+            let t2 = clip_of(p, bid)
+            assert close(t2.src_time((cut + 30).to_f64(), 30.0), c.src_time((cut + 30).to_f64(), 30.0), 1e-9)
+        }
+    }
+    let (p, id) = proj()
+    p.set_ramp(id, ramp_presets()[0].pts)
+    p.set_ramp(id, [])
+    assert std.num.max(clip_of(p, id).len - 300, 300 - clip_of(p, id).len) <= 2
+}
+
+test "fps change rescales the timeline" {
+    let (p, id) = proj()
+    let _b = p.split(id, 100)
+    p.set_fps(60, 1)
+    assert clip_of(p, id).len == 200
+    assert p.len() == 600
+}
+
+test "edges are sorted and unique" {
+    let (p, id) = proj()
+    let _b = p.split(id, 100)
+    p.markers.push(Marker { f: 100, name: "m" })
+    let e = p.edges([])
+    assert e.len() == 3
+    assert e[0] == 0 && e[1] == 100 && e[2] == 300
+}
+
+test "undo and redo walk snapshots" {
+    let (p, _id) = proj()
+    let h = history_new()
+    h.push(p.clone())
+    p.name = "Edited"
+    let back = h.undo_step(p.clone()) ?? { return }
+    assert back.name == "Untitled"
+    assert h.can_redo()
+    let fwd = h.redo_step(back.clone()) ?? { return }
+    assert fwd.name == "Edited"
+}

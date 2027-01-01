@@ -1,0 +1,1338 @@
+/// Every editing tool as a plain function on the project, so each call is one undo step and can
+/// be tested without a window. `call_tool` is the one entry point the MCP server uses.
+namespace snip
+
+/// The editor's state: the document, its history and what the person is looking at.
+pub struct Engine {
+    pub p: Project
+    pub hist: History
+    pub path: Option<str>
+    pub head: f64
+    pub sel: Vec<u64>
+    pub dirty: bool
+    pub job: Option<Job>
+}
+
+/// A fresh, empty editor.
+pub fn engine_new() -> Engine {
+    Engine { p: project_new(), hist: history_new(), path: .None, head: 0.0, sel: [], dirty: false, job: .None }
+}
+
+/// The answer to one tool call.
+pub struct ToolOut {
+    pub ok: bool
+    pub text: str
+}
+
+// ---------------------------------------------------------------- lookups
+
+priv fn find_clip(p: Project, i: u64) -> Clip fails { Fail } {
+    p.clip(i) ?? { fail no("There is no clip with id $i. Call get_project for the current ids.") }
+}
+
+priv fn find_track(p: Project, i: u64) -> u64 fails { Fail } {
+    for t in 0..p.tracks.len() {
+        if p.tracks[t].id == i { return t }
+    }
+    fail no("There is no track with id $i")
+}
+
+priv fn clip_ids(p: Project, a: std.json.Value) -> Vec<u64> fails { Fail } {
+    let ids = jids(jget(a, "ids"))
+    for i in 0..ids.len() { find_clip(p, ids[i])? }
+    ids
+}
+
+priv fn unlocked(p: Project, ids: Vec<u64>) fails { Fail } {
+    for k in 0..ids.len() {
+        if p.locate(ids[k]) is .Some(loc) {
+            if p.tracks[loc.0].locked {
+                fail no("Clip ${ids[k]} is on track \"${p.tracks[loc.0].name}\", which the person has locked. Ask them, or unlock it with update_track.")
+            }
+        }
+    }
+}
+
+priv fn param_find(name: str) -> u64 fails { Fail } {
+    let k = plain(name)
+    let t = param_table()
+    for i in 0..t.len() {
+        if plain(t[i].name) == k || plain(t[i].key) == k { return t[i].id }
+    }
+    let names: Vec<str> = []
+    for i in 0..t.len() { names.push(t[i].name.clone()) }
+    fail no("There is no setting called \"$name\". Settings: ${std.text.join(names, ", ")}")
+}
+
+priv fn media_word(k: MediaKind) -> str {
+    match k {
+        MediaKind.Video => "video"
+        MediaKind.Image => "picture"
+        MediaKind.Audio => "sound"
+    }
+}
+
+/// Lists names of a choice set for error messages.
+priv fn names_of(all: Vec<str>) -> str { std.text.join(all, ", ") }
+
+/// Finds a choice by label or id. `what` names it in the error.
+priv fn pick_name(all: Vec<str>, s: str, what: str) -> u64 fails { Fail } {
+    let k0 = plain(s)
+    let k = if k0.is_empty() { "none" } else { k0 }
+    for i in 0..all.len() {
+        if plain(all[i]) == k { return i }
+    }
+    fail no("There is no $what called \"$s\". Choose from: ${names_of(all)}")
+}
+
+priv fn blend_names() -> Vec<str> { let v: Vec<str> = []; for x in blend_all() { v.push(x.name()) }; v }
+priv fn mask_names() -> Vec<str> { let v: Vec<str> = []; for x in maskshape_all() { v.push(x.name()) }; v }
+priv fn bgfill_names() -> Vec<str> { let v: Vec<str> = []; for x in bgfill_all() { v.push(x.name()) }; v }
+priv fn trans_names() -> Vec<str> { let v: Vec<str> = []; for x in transkind_all() { v.push(x.name()) }; v }
+priv fn anim_names() -> Vec<str> { let v: Vec<str> = []; for x in anim_all() { v.push(x.name()) }; v }
+priv fn loop_names() -> Vec<str> { let v: Vec<str> = []; for x in loopanim_all() { v.push(x.name()) }; v }
+priv fn voice_names() -> Vec<str> { let v: Vec<str> = []; for x in voice_all() { v.push(x.name()) }; v }
+priv fn align_names() -> Vec<str> { let v: Vec<str> = []; for x in align_all() { v.push(x.name()) }; v }
+priv fn ease_names() -> Vec<str> { let v: Vec<str> = []; for x in ease_all() { v.push(x.name()) }; v }
+
+// ---------------------------------------------------------------- reading
+
+priv fn kind_word(p: Project, c: Clip) -> str {
+    match c.src {
+        Src.Media { id } => {
+            match p.media_ix(id) {
+                .Some(mi) => media_word(p.media[mi].kind)
+                .None => "missing"
+            }
+        }
+        Src.Text { style } => if style.caption { "caption" } else { "title" }
+        Src.Solid { .. } => "colour"
+        Src.Gradient { .. } => "gradient"
+        Src.Adjust => "adjustment"
+    }
+}
+
+/// One clip as JSON: only what differs from the defaults.
+pub fn clip_json(p: Project, c: Clip, full: bool) -> str {
+    let fps = p.fps()
+    let o: Vec<(str, str)> = []
+    o.push(("id", "${c.id}"))
+    o.push(("kind", jq(kind_word(p, c))))
+    o.push(("start", jn(p.secs(c.start))))
+    o.push(("end", jn(p.secs(c.end()))))
+    match c.src {
+        Src.Text { style } => o.push(("text", jq(style.text)))
+        Src.Media { id } => {
+            o.push(("name", jq(c.name)))
+            o.push(("media_id", "$id"))
+            if !c.freeze {
+                o.push(("source_start", jn(c.in_s)))
+                o.push(("source_end", jn(c.in_s + c.src_len(fps))))
+            } else {
+                o.push(("frozen_at", jn(c.in_s)))
+            }
+        }
+        Src.Solid { c: k } => o.push(("color", jq(hex(k))))
+        Src.Gradient { a, b } => {
+            o.push(("color", jq(hex(a))))
+            o.push(("color2", jq(hex(b))))
+        }
+        Src.Adjust => ()
+    }
+    if c.speed != 1.0 { o.push(("speed", jn(c.speed))) }
+    if c.ramp.len() > 0 {
+        let pts = c.ramp_points()
+        let items: Vec<str> = []
+        for i in 0..pts.len() { items.push(jobj([("at", jn(pts[i].0)), ("speed", jn(pts[i].1))])) }
+        o.push(("speed_curve", jarr(items)))
+    }
+    if c.slowmo != SlowMo.Smooth { o.push(("slow_motion", jq(plain(c.slowmo.name())))) }
+    let table = param_table()
+    let set: Vec<(str, str)> = []
+    for i in 0..table.len() {
+        let info = table[i]
+        if c.props.get(info.id) != info.def && !c.props.keyed(info.id) { set.push((info.name.clone(), jn(c.props.get(info.id)))) }
+    }
+    if set.len() > 0 { o.push(("settings", jobj(set))) }
+    let keys: Vec<(str, str)> = []
+    for i in 0..c.props.keys.len() {
+        let pk = c.props.keys[i]
+        let ks: Vec<str> = []
+        for j in 0..pk.ks.len() {
+            let k = pk.ks[j]
+            ks.push(jobj([("time", jn(p.secs(k.f))), ("value", jn(k.v)), ("ease", jq(k.ease.name()))]))
+        }
+        keys.push((table[pk.p].name.clone(), jarr(ks)))
+    }
+    if keys.len() > 0 { o.push(("keyframes", jobj(keys))) }
+    if c.trans is .Some(t) { o.push(("transition_in", jobj([("kind", jq(t.kind.name())), ("duration", jn(p.secs(t.len)))]))) }
+    if c.blend != Blend.Normal { o.push(("blend_mode", jq(c.blend.name()))) }
+    if c.mask != MaskShape.Off { o.push(("mask", jq(c.mask.name()))) }
+    if c.bg_fill != BgFill.Off { o.push(("empty_area", jq(c.bg_fill.name()))) }
+    if c.anim_loop != LoopAnim.Off { o.push(("loop_animation", jq(c.anim_loop.name()))) }
+    if c.afx.voice != Voice.Off { o.push(("voice", jq(c.afx.voice.name()))) }
+    if c.anim_in != Anim.Off { o.push(("animate_in", jobj([("kind", jq(c.anim_in.name())), ("duration", jn(p.secs(c.anim_in_len)))]))) }
+    if c.anim_out != Anim.Off { o.push(("animate_out", jobj([("kind", jq(c.anim_out.name())), ("duration", jn(p.secs(c.anim_out_len)))]))) }
+    if c.fade_in > 0 { o.push(("fade_in", jn(p.secs(c.fade_in)))) }
+    if c.fade_out > 0 { o.push(("fade_out", jn(p.secs(c.fade_out)))) }
+    if c.muted { o.push(("muted", "true")) }
+    if c.disabled { o.push(("hidden", "true")) }
+    if c.flip_h { o.push(("flip_horizontal", "true")) }
+    if c.flip_v { o.push(("flip_vertical", "true")) }
+    if c.fill { o.push(("fill_frame", "true")) }
+    if c.mask_invert { o.push(("mask_invert", "true")) }
+    if c.afx.enhance { o.push(("clear_voice", "true")) }
+    if c.afx.level { o.push(("even_loudness", "true")) }
+    if c.key_color is .Some(k) { o.push(("green_screen", jq(hex(Rgba { r: k.r, g: k.g, b: k.b, a: 255 })))) }
+    if c.afx.denoise > 0.0 { o.push(("noise_removal", jn(c.afx.denoise))) }
+    if full {
+        match c.src {
+            Src.Text { style } => {
+                let m: Vec<(str, str)> = [("size", jn(style.size)), ("color", jq(hex(style.color)))]
+                if !style.font.is_empty() { m.push(("font", jq(style.font))) }
+                if style.stroke > 0.0 { m.push(("outline", jn(style.stroke))) }
+                if style.bg is .Some(b) { m.push(("box_color", jq(hex(b)))) }
+                o.push(("style", jobj(m)))
+            }
+            _ => ()
+        }
+    }
+    jobj(o)
+}
+
+/// The whole project as JSON for `get_project`.
+pub fn describe(e: Engine) -> str {
+    let p = e.p
+    let media: Vec<str> = []
+    for i in 0..p.media.len() {
+        let m = p.media[i].clone()
+        let o: Vec<(str, str)> = [("id", "${m.id}"), ("name", jq(m.name)), ("path", jq(m.path)), ("kind", jq(media_word(m.kind)))]
+        if m.kind != MediaKind.Image { o.push(("duration", jn(m.dur))) }
+        if m.kind != MediaKind.Audio {
+            o.push(("width", "${m.w}"))
+            o.push(("height", "${m.h}"))
+        }
+        if m.kind == MediaKind.Video { o.push(("fps", jn(m.fps))) }
+        if m.has_audio { o.push(("has_audio", "true")) }
+        if m.missing { o.push(("missing", "true")) }
+        media.push(jobj(o))
+    }
+    let tracks: Vec<str> = []
+    for t in 0..p.tracks.len() {
+        let tr = p.tracks[t].clone()
+        let clips: Vec<str> = []
+        for i in 0..tr.clips.len() { clips.push(clip_json(p, tr.clips[i].clone(), true)) }
+        let o: Vec<(str, str)> = [("id", "${tr.id}"), ("name", jq(tr.name)), ("kind", jq(if tr.kind == TrackKind.Video { "video" } else { "sound" })), ("clips", jarr(clips))]
+        if t == 0 { o.push(("main", "true")) }
+        if tr.muted { o.push(("muted", "true")) }
+        if tr.hidden { o.push(("hidden", "true")) }
+        if tr.locked { o.push(("locked", "true")) }
+        if tr.volume != 1.0 { o.push(("volume", jn(tr.volume * 100.0))) }
+        tracks.push(jobj(o))
+    }
+    let markers: Vec<str> = []
+    for i in 0..p.markers.len() {
+        let m = p.markers[i].clone()
+        if m.name.is_empty() {
+            markers.push(jobj([("time", jn(p.secs(m.f)))]))
+        } else {
+            markers.push(jobj([("time", jn(p.secs(m.f))), ("name", jq(m.name))]))
+        }
+    }
+    let range = match p.range {
+        .Some(r) => jarr([jn(p.secs(r.a)), jn(p.secs(r.b))])
+        .None => "null"
+    }
+    let sel: Vec<str> = []
+    for i in 0..e.sel.len() { sel.push("${e.sel[i]}") }
+    jobj([
+        ("name", jq(p.name)), ("width", "${p.w}"), ("height", "${p.h}"), ("fps", jn(p.fps())), ("duration", jn(p.secs(p.len()))),
+        ("export_range", range), ("media", jarr(media)), ("tracks", jarr(tracks)), ("markers", jarr(markers)),
+        ("playhead", jn(e.head)), ("selection", jarr(sel)),
+        ("file", match e.path { .Some(x) => jq(x), .None => "null" }), ("unsaved_changes", if e.dirty { "true" } else { "false" }),
+    ])
+}
+
+priv fn name_list(v: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..v.len() { out.push(jq(v[i])) }
+    jarr(out)
+}
+
+/// `list_options`: every name and range.
+pub fn options(only: Option<str>) -> str fails { Fail } {
+    let table = param_table()
+    let groups: Vec<(str, Group)> = [
+        ("Position and size", Group.Transform), ("Crop", Group.Crop), ("Light", Group.Light), ("Colour", Group.Color),
+        ("Split tone", Group.Tone), ("Movement effects", Group.Motion), ("Picture effects", Group.Effect), ("Mask", Group.Mask),
+        ("Green screen", Group.Key), ("Sound", Group.Audio),
+    ]
+    let set: Vec<(str, str)> = []
+    for g in 0..groups.len() {
+        let items: Vec<(str, str)> = []
+        for i in 0..table.len() {
+            if table[i].group == groups[g].1 { items.push((table[i].name.clone(), jarr([jn(table[i].min), jn(table[i].max), jn(table[i].def)]))) }
+        }
+        set.push((groups[g].0.clone(), jobj(items)))
+    }
+    let fl: Vec<str> = []
+    let all_f = filters()
+    for i in 0..all_f.len() { fl.push(all_f[i].name.clone()) }
+    let ef: Vec<str> = []
+    let all_e = effects()
+    for i in 0..all_e.len() { ef.push(all_e[i].name.clone()) }
+    let ramps: Vec<(str, str)> = []
+    let rp = ramp_presets()
+    for i in 0..rp.len() {
+        let pts: Vec<str> = []
+        for j in 0..rp[i].pts.len() { pts.push(jarr([jn(rp[i].pts[j].0), jn(rp[i].pts[j].1)])) }
+        ramps.push((rp[i].name.clone(), jarr(pts)))
+    }
+    let tp: Vec<str> = []
+    let tps = title_presets()
+    for i in 0..tps.len() { tp.push(tps[i].name.clone()) }
+    let sections: Vec<(str, str)> = [
+        ("settings", jobj(set)), ("filters", name_list(fl)), ("effects", name_list(ef)), ("transitions", name_list(trans_names())),
+        ("blend_modes", name_list(blend_names())), ("masks", name_list(mask_names())), ("empty_area", name_list(bgfill_names())),
+        ("animations", name_list(anim_names())), ("loop_animations", name_list(loop_names())), ("easings", name_list(ease_names())),
+        ("speed_curves", jobj(ramps)), ("voices", name_list(voice_names())), ("title_presets", name_list(tp)),
+    ]
+    match only {
+        .None => {
+            let all: Vec<(str, str)> = [("settings_note", jq("Each is [lowest, highest, normal]. Position is percent of the picture from the centre; Y grows downward."))]
+            for i in 0..sections.len() { all.push((sections[i].0.clone(), sections[i].1.clone())) }
+            jobj(all)
+        }
+        .Some(k0) => {
+            let k = k0.trim()
+            for i in 0..sections.len() {
+                if sections[i].0 == k { return jobj([(sections[i].0.clone(), sections[i].1.clone())]) }
+            }
+            fail no("There is no section \"$k\". Use settings, filters, effects, transitions, blend_modes, masks, empty_area, animations, loop_animations, easings, speed_curves, voices or title_presets")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- editing helpers
+
+priv fn apply_settings(mut c: Clip, a: std.json.Value) fails { Fail } {
+    match a {
+        std.json.Value.Object { keys, values } => {
+            let table = param_table()
+            for i in 0..keys.len() {
+                let pid = param_find(keys[i])?
+                let info = table[pid]
+                let v = values[i].as_f64() ?? 0.0
+                if v < info.min - 0.001 || v > info.max + 0.001 { fail no("${info.name} must be between ${jn(info.min)} and ${jn(info.max)}") }
+                c.props.clear_keys(pid, 0.0)
+                c.props.v[pid] = v
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn style_colour(a: std.json.Value, k: str) -> Option<Option<Rgba>> fails { Fail } {
+    let s = js(a, k) ?? { return .None }
+    if s.trim().is_empty() { return .Some(.None) }
+    .Some(.Some(colour(s)?))
+}
+
+priv fn clamp_set(a: std.json.Value, k: str, cur: f64, lo: f64, hi: f64) -> f64 {
+    match jf(a, k) {
+        .Some(v) => std.f64.clamp(v, lo, hi)
+        .None => cur
+    }
+}
+
+priv fn apply_style(mut t: TextStyle, a: std.json.Value) fails { Fail } {
+    if !a.is_object() { return }
+    if js(a, "preset") is .Some(n) {
+        let all = title_presets()
+        let found = false
+        for i in 0..all.len() {
+            if plain(all[i].name) == plain(n) {
+                let keep_text = t.text.clone()
+                let keep_caption = t.caption
+                t = TextStyle { text: keep_text, caption: keep_caption, ..all[i].style.clone() }
+                found = true
+            }
+        }
+        if !found {
+            let names: Vec<str> = []
+            for i in 0..all.len() { names.push(all[i].name.clone()) }
+            fail no("There is no title preset called \"$n\". Choose from: ${std.text.join(names, ", ")}")
+        }
+    }
+    if js(a, "font") is .Some(f) { t.font = f.clone() }
+    t.size = clamp_set(a, "size", t.size, 16.0, 400.0)
+    t.line_height = clamp_set(a, "line_height", t.line_height, 0.7, 2.5)
+    t.spacing = clamp_set(a, "letter_spacing", t.spacing, -10.0, 40.0)
+    t.stroke = clamp_set(a, "outline", t.stroke, 0.0, 40.0)
+    t.shadow = clamp_set(a, "shadow", t.shadow, 0.0, 60.0)
+    t.shadow_dist = clamp_set(a, "shadow_distance", t.shadow_dist, 0.0, 40.0)
+    t.bg_pad = clamp_set(a, "box_padding", t.bg_pad, 0.0, 100.0)
+    t.bg_round = clamp_set(a, "box_roundness", t.bg_round, 0.0, 100.0)
+    t.wrap = clamp_set(a, "wrap_width", t.wrap, 20.0, 100.0)
+    if jb(a, "bold") is .Some(v) { t.bold = v }
+    if jb(a, "italic") is .Some(v) { t.italic = v }
+    if js(a, "align") is .Some(v) {
+        let name = if plain(v) == "center" { "Centre" } else { v }
+        let i = pick_name(align_names(), name, "alignment")?
+        t.align = align_all()[i]
+    }
+    if style_colour(a, "color")? is .Some(c) { if c is .Some(v) { t.color = v } }
+    if style_colour(a, "color2")? is .Some(c) { t.gradient = c }
+    if style_colour(a, "outline_color")? is .Some(c) { if c is .Some(v) { t.stroke_color = v } }
+    if style_colour(a, "shadow_color")? is .Some(c) { if c is .Some(v) { t.shadow_color = v } }
+    if style_colour(a, "box_color")? is .Some(c) { t.bg = c }
+}
+
+priv fn apply_anim(p: Project, a: std.json.Value, kind: Anim, len: i64, is_text: bool) -> (Anim, i64) fails { Fail } {
+    if js(a, "kind") is .Some(k) {
+        let i = pick_name(anim_names(), k, "animation")?
+        let chosen = anim_all()[i]
+        if chosen == Anim.Typewriter && !is_text { fail no("Typewriter works on titles only") }
+        let d = std.f64.clamp(jf(a, "duration") ?? 0.5, 0.1, 3.0)
+        return (chosen, std.num.max(p.frames(d), 2))
+    }
+    (kind, len)
+}
+
+/// Seconds argument as frames, with range checks.
+priv fn at_arg(p: Project, a: std.json.Value, k: str) -> Option<i64> fails { Fail } {
+    let v = jf(a, k) ?? { return .None }
+    if v < 0.0 { fail no("\"$k\" cannot be negative") }
+    if v > 360000.0 { fail no("\"$k\" is too large; times are in seconds") }
+    .Some(p.frames(v))
+}
+
+priv fn need_at(p: Project, a: std.json.Value, k: str) -> i64 fails { Fail } {
+    at_arg(p, a, k)? ?? { fail no("\"$k\" is needed") }
+}
+
+priv fn long_arg(p: Project, a: std.json.Value) -> i64 fails { Fail } {
+    let d = jf(a, "duration") ?? 4.0
+    if d < 0.01 || d > 36000.0 { fail no("\"duration\" must be more than 0 seconds") }
+    std.num.max(p.frames(d), 1)
+}
+
+priv fn check_free(p: Project, t: u64, start: i64, len: i64, me: Vec<u64>) fails { Fail } {
+    for i in 0..p.tracks[t].clips.len() {
+        let o = p.tracks[t].clips[i].clone()
+        if !me.contains(o.id) && o.start < start + len && o.end() > start {
+            fail no("Track \"${p.tracks[t].name}\" already has clip ${o.id} from ${jn(p.secs(o.start))} to ${jn(p.secs(o.end()))} s there. Choose another time or track, or set insert to true to push clips aside.")
+        }
+    }
+}
+
+/// Makes room on a track: a clip in the way is split and moved together with everything after it.
+priv fn push_aside(mut p: Project, t: u64, at: i64, len: i64) {
+    if p.tracks[t].clip_at(at) is .Some(ci) {
+        let x = p.tracks[t].clips[ci].clone()
+        if x.start < at { let _n = p.split(x.id, at) }
+    }
+    for i in 0..p.tracks[t].clips.len() {
+        if p.tracks[t].clips[i].start >= at { p.tracks[t].clips[i].start += len }
+    }
+}
+
+/// Places a new clip on the asked track, or the first with room. Returns its id.
+priv fn place(mut p: Project, c: Clip, kind: TrackKind, a: std.json.Value, above: bool) -> u64 fails { Fail } {
+    let insert = jb(a, "insert") ?? false
+    let t: u64 = 0
+    if ji(a, "track_id") is .Some(i) {
+        t = find_track(p, i)?
+        if p.tracks[t].kind != kind { fail no("Track \"${p.tracks[t].name}\" is for ${if kind == TrackKind.Video { "sound" } else { "pictures" }}") }
+        if p.tracks[t].locked { fail no("Track \"${p.tracks[t].name}\" is locked") }
+    } else if insert {
+        let found = false
+        for i in 0..p.tracks.len() {
+            if !found && p.tracks[i].kind == kind && !p.tracks[i].locked {
+                t = i
+                found = true
+            }
+        }
+        if !found { t = p.add_track(kind) }
+    } else {
+        t = p.free_track(kind, c.start, c.len, if above { Option<u64>.Some(1) } else { Option<u64>.None })
+    }
+    if insert { push_aside(mut p, t, c.start, c.len) } else { check_free(p, t, c.start, c.len, [])? }
+    p.insert(t, c.clone())
+}
+
+// ---------------------------------------------------------------- editing tools
+
+priv fn added(p: Project, id: u64) -> str {
+    let c = p.clip(id) ?? clip_new(0, "", Src.Adjust, 0, 1)
+    jobj([("id", "$id"), ("clip", clip_json(p, c, false))])
+}
+
+priv fn out_clips(p: Project, ids: Vec<u64>) -> str {
+    let items: Vec<str> = []
+    for i in 0..ids.len() {
+        if p.clip(ids[i]) is .Some(c) { items.push(clip_json(p, c, false)) }
+    }
+    jarr(items)
+}
+
+priv fn t_add_clip(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let mid = ji(a, "media_id") ?? { fail no("\"media_id\" is needed") }
+    let mi = p.media_ix(mid) ?? { fail no("There is no media with id $mid. Import the file first.") }
+    let m = p.media[mi].clone()
+    if m.missing { fail no("The file \"${m.path}\" is missing") }
+    let kind = if m.kind == MediaKind.Audio { TrackKind.Audio } else { TrackKind.Video }
+    let start: i64 = 0
+    if at_arg(p, a, "start")? is .Some(s) {
+        start = s
+    } else if kind == TrackKind.Audio {
+        start = 0
+    } else if ji(a, "track_id") is .Some(tid) {
+        start = p.tracks[find_track(p, tid)?].end()
+    } else {
+        start = p.tracks[0].end()
+    }
+    let c = p.make_clip(mid, start) ?? { fail no("could not use that file") }
+    let fps = p.fps()
+    if m.kind == MediaKind.Image {
+        if jf(a, "duration") is .Some(_) { c.len = long_arg(p, a)? }
+    } else {
+        let x = jf(a, "source_start") ?? 0.0
+        if x < 0.0 || x >= m.dur { fail no("source_start must be inside the file, which is ${jn(m.dur)} s long") }
+        let y = match jf(a, "source_end") {
+            .Some(v) => v
+            .None => match jf(a, "duration") {
+                .Some(d) => x + d
+                .None => m.dur
+            }
+        }
+        if y > m.dur + 0.05 { fail no("The file is only ${jn(m.dur)} s long") }
+        if y <= x { fail no("source_end must be after source_start") }
+        c.in_s = x
+        c.len = std.num.max(std.f64.floor((std.num.min(y, m.dur) - x) * fps + 0.01).to_i64(), 1)
+    }
+    apply_settings(mut c, jget(a, "settings"))?
+    let id = place(mut p, c, kind, a, false)?
+    added(p, id)
+}
+
+priv fn t_add_title(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let t = TextStyle { shadow: 8.0, ..text_default() }
+    apply_style(mut t, jget(a, "style"))?
+    t.text = (js(a, "text") ?? { fail no("\"text\" is needed") }).clone()
+    let is_caption = t.caption
+    let id = p.id()
+    let c = clip_new(id, "Title", Src.Text { style: t.clone() }, need_at(p, a, "start")?, long_arg(p, a)?)
+    let lower = match js(jget(a, "style"), "preset") {
+        .Some(q) => plain(q) == "lowerthird"
+        .None => false
+    }
+    c.props.v[P_POS_X] = jf(a, "x") ?? (if lower { -28.0 } else { 0.0 })
+    c.props.v[P_POS_Y] = jf(a, "y") ?? (if lower { 32.0 } else if is_caption { 38.0 } else { 0.0 })
+    let ai = apply_anim(p, jget(a, "animate_in"), c.anim_in, c.anim_in_len, true)?
+    c.anim_in = ai.0
+    c.anim_in_len = ai.1
+    let ao = apply_anim(p, jget(a, "animate_out"), c.anim_out, c.anim_out_len, true)?
+    c.anim_out = ao.0
+    c.anim_out_len = ao.1
+    let placed = place(mut p, c, TrackKind.Video, a, true)?
+    added(p, placed)
+}
+
+priv fn t_add_captions(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let st = title_preset("Caption") ?? text_default()
+    apply_style(mut st, jget(a, "style"))?
+    st.caption = true
+    let items = jitems(jget(a, "captions"))
+    let list: Vec<(i64, i64, str)> = []
+    for i in 0..items.len() {
+        let x = p.frames(std.num.max(jf(items[i], "start") ?? 0.0, 0.0))
+        let y = p.frames(jf(items[i], "end") ?? 0.0)
+        if y <= x { fail no("A caption must end after it starts: ${items[i].encode()}") }
+        list.push((x, y, (js(items[i], "text") ?? "").clone()))
+    }
+    list.sort_by { l, r => std.Ord.cmp(l.0, r.0) }
+    let t = p.add_track(TrackKind.Video)
+    p.tracks[t].name = "Captions"
+    let last: i64 = 0
+    let ids: Vec<str> = []
+    for i in 0..list.len() {
+        let x = std.num.max(list[i].0, last)
+        let y = list[i].1
+        if y <= x { continue }
+        let id = p.id()
+        let c = clip_new(id, "Caption", Src.Text { style: TextStyle { text: list[i].2.clone(), ..st.clone() } }, x, y - x)
+        c.props.v[P_POS_Y] = 38.0
+        last = y
+        ids.push("${p.insert(t, c)}")
+    }
+    jobj([("track_id", "${p.tracks[t].id}"), ("ids", jarr(ids))])
+}
+
+priv fn t_add_shape(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let c1 = match js(a, "color") {
+        .Some(s) => colour(s)?
+        .None => Rgba { r: 40, g: 110, b: 180, a: 255 }
+    }
+    let c2 = match js(a, "color2") {
+        .Some(s) => colour(s)?
+        .None => Rgba { r: 240, g: 120, b: 110, a: 255 }
+    }
+    let kind = js(a, "kind") ?? { fail no("\"kind\" is needed") }
+    let name = "Colour"
+    let src = Src.Solid { c: c1 }
+    if kind == "gradient" {
+        name = "Gradient"
+        src = Src.Gradient { a: c1, b: c2 }
+    } else if kind == "adjustment" {
+        name = "Adjustment"
+        src = Src.Adjust
+    }
+    let id = p.id()
+    let c = clip_new(id, name, src, need_at(p, a, "start")?, long_arg(p, a)?)
+    apply_settings(mut c, jget(a, "settings"))?
+    let placed = place(mut p, c, TrackKind.Video, a, true)?
+    added(p, placed)
+}
+
+priv fn t_trim_clip(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let i = ji(a, "id") ?? { fail no("\"id\" is needed") }
+    find_clip(p, i)?
+    unlocked(p, [i])?
+    let rip = jb(a, "close_gap") ?? false
+    if at_arg(p, a, "end")? is .Some(x) {
+        let c = find_clip(p, i)?
+        if x <= c.start { fail no("The new end must be after the clip's start, ${jn(p.secs(c.start))} s") }
+        p.trim_end(i, x - c.end(), rip)
+    }
+    if at_arg(p, a, "start")? is .Some(x) {
+        let c = find_clip(p, i)?
+        if x >= c.end() { fail no("The new start must be before the clip's end, ${jn(p.secs(c.end()))} s") }
+        p.trim_start(i, x - c.start, rip)
+    }
+    jobj([("clip", clip_json(p, find_clip(p, i)?, false))])
+}
+
+priv fn t_split_clips(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let t = need_at(p, a, "time")?
+    let ids: Vec<u64> = []
+    if jget(a, "ids").is_array() {
+        ids = clip_ids(p, a)?
+    } else {
+        for ti in 0..p.tracks.len() {
+            if p.tracks[ti].locked { continue }
+            if p.tracks[ti].clip_at(t) is .Some(ci) {
+                if p.tracks[ti].clips[ci].start < t { ids.push(p.tracks[ti].clips[ci].id) }
+            }
+        }
+    }
+    unlocked(p, ids.clone())?
+    let made: Vec<(u64, u64)> = []
+    for k in 0..ids.len() {
+        if p.split(ids[k], t) is .Some(n) { made.push((ids[k], n)) }
+    }
+    if made.len() == 0 { fail no("No clip lies across ${jn(jf(a, "time") ?? 0.0)} s") }
+    let pairs: Vec<str> = []
+    for k in 0..made.len() { pairs.push(jobj([("left", "${made[k].0}"), ("right", "${made[k].1}")])) }
+    jobj([("id", "${made[0].1}"), ("split", jarr(pairs))])
+}
+
+priv fn t_delete_clips(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let ids = clip_ids(p, a)?
+    unlocked(p, ids.clone())?
+    p.remove(ids.clone(), jb(a, "close_gap") ?? true)
+    jobj([("deleted", "${ids.len()}"), ("duration", jn(p.secs(p.len())))])
+}
+
+priv fn t_set_keyframes(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let ids = clip_ids(p, a)?
+    unlocked(p, ids.clone())?
+    let q = param_find(js(a, "setting") ?? { fail no("\"setting\" is needed") })?
+    let info = param_table()[q]
+    let ks: Vec<Key> = []
+    let items = jitems(jget(a, "keys"))
+    for i in 0..items.len() {
+        let t = jf(items[i], "time") ?? 0.0
+        let v = jf(items[i], "value") ?? 0.0
+        if t < 0.0 { fail no("Keyframe times count from the start of the clip and cannot be negative") }
+        if v < info.min || v > info.max { fail no("${info.name} must be between ${jn(info.min)} and ${jn(info.max)}") }
+        let ease = Ease.Smooth
+        if js(items[i], "ease") is .Some(e) {
+            let ix = pick_name(ease_names(), e, "easing")?
+            ease = ease_all()[ix]
+        }
+        ks.push(Key { f: p.frames(t), v, ease })
+    }
+    for i in 0..ids.len() {
+        let c = find_clip(p, ids[i])?
+        for k in 0..ks.len() {
+            if ks[k].f > c.len { fail no("A keyframe at ${jn(p.secs(ks[k].f))} s is past the end of clip ${ids[i]}, which is ${jn(p.secs(c.len))} s long") }
+        }
+    }
+    let keep = jb(a, "keep_others") ?? false
+    for i in 0..ids.len() {
+        let loc = p.locate(ids[i]) ?? { continue }
+        if ks.len() == 0 {
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(q, 0.0)
+            continue
+        }
+        if !keep { p.tracks[loc.0].clips[loc.1].props.clear_keys(q, 0.0) }
+        for k in 0..ks.len() {
+            p.tracks[loc.0].clips[loc.1].props.set_key(q, ks[k].f, ks[k].v)
+            for s in 0..p.tracks[loc.0].clips[loc.1].props.keys.len() {
+                if p.tracks[loc.0].clips[loc.1].props.keys[s].p == q {
+                    for j in 0..p.tracks[loc.0].clips[loc.1].props.keys[s].ks.len() {
+                        if p.tracks[loc.0].clips[loc.1].props.keys[s].ks[j].f == ks[k].f {
+                            p.tracks[loc.0].clips[loc.1].props.keys[s].ks[j].ease = ks[k].ease
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jobj([("clips", out_clips(p, ids))])
+}
+
+priv fn t_speed_curve(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let i = ji(a, "id") ?? { fail no("\"id\" is needed") }
+    let c = find_clip(p, i)?
+    unlocked(p, [i])?
+    let mi = p.clip_media(c) ?? { fail no("Clip $i has no file behind it") }
+    if p.media[mi].kind == MediaKind.Image || c.freeze { fail no("A still picture has no speed") }
+    let pts: Vec<(f64, f64)> = []
+    if js(a, "preset") is .Some(n) {
+        let found = false
+        let rp = ramp_presets()
+        for k in 0..rp.len() {
+            if plain(rp[k].name) == plain(n) {
+                pts = rp[k].pts.clone()
+                found = true
+            }
+        }
+        if !found {
+            let names: Vec<str> = []
+            for k in 0..rp.len() { names.push(rp[k].name.clone()) }
+            fail no("There is no speed curve called \"$n\". Choose from: ${std.text.join(names, ", ")}")
+        }
+    } else if jget(a, "points").is_array() {
+        let items = jitems(jget(a, "points"))
+        for k in 0..items.len() { pts.push((jf(items[k], "at") ?? 0.0, jf(items[k], "speed") ?? 1.0)) }
+    } else {
+        fail no("Give a preset or points")
+    }
+    for k in 0..pts.len() {
+        if pts[k].0 < 0.0 || pts[k].0 > 1.0 || pts[k].1 < 0.1 || pts[k].1 > 10.0 {
+            fail no("\"at\" must be 0 to 1 and \"speed\" 0.1 to 10, but one point is at ${jn(pts[k].0)} with speed ${jn(pts[k].1)}")
+        }
+    }
+    p.set_ramp(i, pts)
+    jobj([("clip", clip_json(p, find_clip(p, i)?, false))])
+}
+
+priv fn t_apply_look(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let ids = clip_ids(p, a)?
+    unlocked(p, ids.clone())?
+    let want = js(a, "name") ?? { fail no("\"name\" is needed") }
+    let k = std.f64.clamp(jf(a, "strength") ?? 1.0, 0.0, 1.0)
+    let look: Option<Look> = .None
+    let is_filter = false
+    let fl = filters()
+    for i in 0..fl.len() {
+        if plain(fl[i].name) == plain(want) {
+            look = .Some(Look { name: fl[i].name.clone(), values: fl[i].values.clone() })
+            is_filter = true
+        }
+    }
+    if look is .None {
+        let ef = effects()
+        for i in 0..ef.len() {
+            if plain(ef[i].name) == plain(want) { look = .Some(Look { name: ef[i].name.clone(), values: ef[i].values.clone() }) }
+        }
+    }
+    let l = look ?? {
+        let f_names: Vec<str> = []
+        for i in 0..fl.len() { f_names.push(fl[i].name.clone()) }
+        let e_names: Vec<str> = []
+        let ef = effects()
+        for i in 0..ef.len() { e_names.push(ef[i].name.clone()) }
+        fail no("There is no filter or effect called \"$want\". Filters: ${std.text.join(f_names, ", ")}. Effects: ${std.text.join(e_names, ", ")}")
+    }
+    let table = param_table()
+    let fp = filter_params()
+    for i in 0..ids.len() {
+        let loc = p.locate(ids[i]) ?? { continue }
+        if is_filter {
+            for q in 0..fp.len() { p.tracks[loc.0].clips[loc.1].props.reset(fp[q]) }
+        }
+        for q in 0..l.values.len() {
+            let pid = l.values[q].0
+            let v = l.values[q].1
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(pid, 0.0)
+            let hue = pid == P_SHADOW_HUE || pid == P_HIGH_HUE
+            let d = table[pid].def
+            p.tracks[loc.0].clips[loc.1].props.v[pid] = if hue { v } else { d + (v - d) * k }
+        }
+    }
+    jobj([("clips", out_clips(p, ids))])
+}
+
+priv fn t_set_transition(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let ids = clip_ids(p, a)?
+    unlocked(p, ids.clone())?
+    let k = js(a, "kind") ?? { fail no("\"kind\" is needed") }
+    let none = plain(k) == "none"
+    let kind = transkind_all()[0]
+    if !none { kind = transkind_all()[pick_name(trans_names(), k, "transition")?] }
+    let len = std.num.max(p.frames(std.f64.clamp(jf(a, "duration") ?? 0.7, 0.05, 4.0)), 2)
+    for i in 0..ids.len() {
+        let loc = p.locate(ids[i]) ?? { continue }
+        if p.tracks[loc.0].kind != TrackKind.Video { fail no("Transitions are for pictures; use fade_in and fade_out for sound") }
+        p.tracks[loc.0].clips[loc.1].trans = if none { Option<Transition>.None } else { Option<Transition>.Some(Transition { kind, len }) }
+    }
+    let alone: Vec<str> = []
+    for i in 0..ids.len() {
+        let loc = p.locate(ids[i]) ?? { continue }
+        let c = p.tracks[loc.0].clips[loc.1].clone()
+        if p.tracks[loc.0].prev_touching(c.id, c.start) is .None { alone.push("${ids[i]}") }
+    }
+    let o: Vec<(str, str)> = [("clips", out_clips(p, ids))]
+    if alone.len() > 0 && !none {
+        o.push(("note", jq("No clip touches the start of [${std.text.join(alone, ", ")}], so the transition runs from the empty background there.")))
+    }
+    jobj(o)
+}
+
+priv fn t_set_markers(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    if jb(a, "clear") ?? false { p.markers.clear() }
+    let items = jitems(jget(a, "add"))
+    for i in 0..items.len() {
+        let x = p.frames(std.num.max(jf(items[i], "time") ?? 0.0, 0.0))
+        let keep: Vec<Marker> = []
+        for m in 0..p.markers.len() {
+            if p.markers[m].f != x { keep.push(Marker { f: p.markers[m].f, name: p.markers[m].name.clone() }) }
+        }
+        keep.push(Marker { f: x, name: (js(items[i], "name") ?? "").clone() })
+        p.markers = keep
+    }
+    p.markers.sort_by { l, r => std.Ord.cmp(l.f, r.f) }
+    jobj([("markers", "${p.markers.len()}")])
+}
+
+priv fn t_set_project(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    if jf(a, "fps") is .Some(v) {
+        if v < 1.0 || v > 120.0 { fail no("fps must be between 1 and 120") }
+        let num: u32 = std.f64.round(v * 1000.0).to_u32()
+        let den: u32 = 1000
+        let common: Vec<(f64, u32, u32)> = [(23.976, 24000, 1001), (29.97, 30000, 1001), (59.94, 60000, 1001)]
+        for i in 0..common.len() {
+            if std.f64.abs(common[i].0 - v) < 0.006 {
+                num = common[i].1
+                den = common[i].2
+            }
+        }
+        if den == 1000 && num % 1000 == 0 {
+            num = num / 1000
+            den = 1
+        }
+        p.set_fps(num, den)
+    }
+    if jf(a, "width") is .Some(v) {
+        if v < 16.0 || v > 7680.0 { fail no("width must be between 16 and 7680") }
+        p.w = (v.to_u32() + 1) / 2 * 2
+    }
+    if jf(a, "height") is .Some(v) {
+        if v < 16.0 || v > 7680.0 { fail no("height must be between 16 and 7680") }
+        p.h = (v.to_u32() + 1) / 2 * 2
+    }
+    if js(a, "background") is .Some(v) {
+        let c = colour(v)?
+        p.bg = Rgba { r: c.r, g: c.g, b: c.b, a: 255 }
+    }
+    if jb(a, "clear_range") ?? false { p.range = .None }
+    let rs = at_arg(p, a, "range_start")?
+    let re = at_arg(p, a, "range_end")?
+    if rs is .Some(x) {
+        if re is .Some(y) {
+            if y <= x { fail no("range_end must be after range_start") }
+            p.range = .Some(Span { a: x, b: y })
+        } else {
+            fail no("Give both range_start and range_end")
+        }
+    } else if re is .Some(_) {
+        fail no("Give both range_start and range_end")
+    }
+    jobj([("width", "${p.w}"), ("height", "${p.h}"), ("fps", jn(p.fps())), ("duration", jn(p.secs(p.len())))])
+}
+
+priv fn t_update_track(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let t: u64 = 0
+    if ji(a, "track_id") is .Some(i) {
+        t = find_track(p, i)?
+    } else if js(a, "kind") is .Some(k) {
+        t = p.add_track(if k == "sound" { TrackKind.Audio } else { TrackKind.Video })
+    } else {
+        fail no("Give track_id to change a track, or kind to add one")
+    }
+    if js(a, "name") is .Some(v) { p.tracks[t].name = v.clone() }
+    if jb(a, "muted") is .Some(v) { p.tracks[t].muted = v }
+    if jb(a, "hidden") is .Some(v) { p.tracks[t].hidden = v }
+    if jb(a, "locked") is .Some(v) { p.tracks[t].locked = v }
+    if jf(a, "volume") is .Some(v) { p.tracks[t].volume = std.f64.clamp(v / 100.0, 0.0, 2.0) }
+    jobj([("id", "${p.tracks[t].id}"), ("name", jq(p.tracks[t].name))])
+}
+
+priv fn t_update_clips(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let ids = clip_ids(p, a)?
+    unlocked(p, ids.clone())?
+    if jf(a, "speed") is .Some(v) {
+        if v < 0.1 || v > 10.0 { fail no("speed must be between 0.1 and 10") }
+        for i in 0..ids.len() {
+            let c = find_clip(p, ids[i])?
+            let still = match p.clip_media(c) {
+                .Some(mi) => p.media[mi].kind == MediaKind.Image
+                .None => true
+            }
+            if c.freeze || still { fail no("Clip ${ids[i]} is a still picture, so it has no speed") }
+            p.set_speed(ids[i], v)
+        }
+    }
+    let start = jf(a, "start")
+    let tid = ji(a, "track_id")
+    if start is .Some(_) || tid is .Some(_) {
+        if ids.len() != 1 { fail no("start and track_id move one clip at a time") }
+        let i = ids[0]
+        let loc = p.locate(i) ?? { fail no("There is no clip with id $i") }
+        let t0 = loc.0
+        let k = loc.1
+        let t = t0
+        if tid is .Some(x) { t = find_track(p, x)? }
+        if p.tracks[t].kind != p.tracks[t0].kind { fail no("A picture clip cannot go on a sound track, or the other way round") }
+        if p.tracks[t].locked { fail no("Track \"${p.tracks[t].name}\" is locked") }
+        if start is .Some(s) { if s < 0.0 { fail no("start cannot be negative") } }
+        let c0 = p.tracks[t0].clips[k].clone()
+        let at = match start {
+            .Some(s) => p.frames(s)
+            .None => c0.start
+        }
+        if jb(a, "insert") ?? false {
+            // Lift the clip out, make room, and drop it in.
+            let rest: Vec<Clip> = []
+            for j in 0..p.tracks[t0].clips.len() { if j != k { rest.push(p.tracks[t0].clips[j].clone()) } }
+            p.tracks[t0].clips = rest
+            push_aside(mut p, t, at, c0.len)
+            let moved = c0.clone()
+            moved.start = at
+            let _id = p.insert(t, moved)
+        } else {
+            check_free(p, t, at, c0.len, [i])?
+            let rest: Vec<Clip> = []
+            for j in 0..p.tracks[t0].clips.len() { if j != k { rest.push(p.tracks[t0].clips[j].clone()) } }
+            p.tracks[t0].clips = rest
+            let moved = c0.clone()
+            moved.start = at
+            let _id = p.insert(t, moved)
+        }
+    }
+    for n in 0..ids.len() {
+        let i = ids[n]
+        let loc = p.locate(i) ?? { continue }
+        let c = p.tracks[loc.0].clips[loc.1].clone()
+        let len = c.len
+        apply_settings(mut c, jget(a, "settings"))?
+        if js(a, "name") is .Some(v) { c.name = v.clone() }
+        if js(a, "slow_motion") is .Some(v) {
+            c.slowmo = if v == "blend" { SlowMo.Blend } else if v == "off" { SlowMo.Off } else { SlowMo.Smooth }
+        }
+        if js(a, "blend_mode") is .Some(v) { c.blend = blend_all()[pick_name(blend_names(), v, "blend mode")?] }
+        if js(a, "mask") is .Some(v) { c.mask = maskshape_all()[pick_name(mask_names(), v, "mask")?] }
+        if js(a, "empty_area") is .Some(v) { c.bg_fill = bgfill_all()[pick_name(bgfill_names(), v, "choice")?] }
+        if js(a, "loop_animation") is .Some(v) { c.anim_loop = loopanim_all()[pick_name(loop_names(), v, "repeating animation")?] }
+        if js(a, "voice") is .Some(v) { c.afx.voice = voice_all()[pick_name(voice_names(), v, "voice")?] }
+        if js(a, "green_screen") is .Some(v) {
+            if v.trim().is_empty() {
+                c.key_color = .None
+            } else {
+                let k = colour(v)?
+                c.key_color = .Some(Rgba { r: k.r, g: k.g, b: k.b, a: 255 })
+            }
+        }
+        if jb(a, "mask_invert") is .Some(v) { c.mask_invert = v }
+        if jb(a, "flip_horizontal") is .Some(v) { c.flip_h = v }
+        if jb(a, "flip_vertical") is .Some(v) { c.flip_v = v }
+        if jb(a, "fill_frame") is .Some(v) { c.fill = v }
+        if jb(a, "muted") is .Some(v) { c.muted = v }
+        if jb(a, "hidden") is .Some(v) { c.disabled = v }
+        if jb(a, "keep_pitch") is .Some(v) { c.afx.keep_pitch = v }
+        if jb(a, "clear_voice") is .Some(v) { c.afx.enhance = v }
+        if jb(a, "even_loudness") is .Some(v) { c.afx.level = v }
+        if jf(a, "fade_in") is .Some(x) { c.fade_in = std.num.min(p.frames(std.num.max(x, 0.0)), len) }
+        if jf(a, "fade_out") is .Some(x) { c.fade_out = std.num.min(p.frames(std.num.max(x, 0.0)), len) }
+        c.afx.denoise = clamp_set(a, "noise_removal", c.afx.denoise, 0.0, 100.0)
+        c.afx.bass = clamp_set(a, "bass", c.afx.bass, -18.0, 18.0)
+        c.afx.treble = clamp_set(a, "treble", c.afx.treble, -18.0, 18.0)
+        let is_text = c.is_text()
+        let ai = apply_anim(p, jget(a, "animate_in"), c.anim_in, c.anim_in_len, is_text)?
+        c.anim_in = ai.0
+        c.anim_in_len = ai.1
+        let ao = apply_anim(p, jget(a, "animate_out"), c.anim_out, c.anim_out_len, is_text)?
+        c.anim_out = ao.0
+        c.anim_out_len = ao.1
+        if js(a, "text") is .Some(_) || jget(a, "style").is_object() {
+            match c.src {
+                Src.Text { style } => {
+                    let st = style.clone()
+                    apply_style(mut st, jget(a, "style"))?
+                    if js(a, "text") is .Some(v) { st.text = v.clone() }
+                    c.src = Src.Text { style: st }
+                }
+                _ => fail no("Clip $i is not a title")
+            }
+        }
+        p.tracks[loc.0].clips[loc.1] = c
+    }
+    jobj([("clips", out_clips(p, ids))])
+}
+
+/// Replaces "$2" with the clip made by step 2.
+priv fn refer(v: std.json.Value, made: Vec<Option<u64>>) -> std.json.Value fails { Fail } {
+    match v {
+        std.json.Value.Str { value } => {
+            if value.len() > 1 && value.byte(0) == 36 {
+                let digits = value[1..value.len()]
+                let n = std.num.parse_u64(digits) ?? { return v.clone() }
+                if n >= 1 && n <= made.len() {
+                    if made[n - 1] is .Some(id) { return std.json.Value.from_u64(id) }
+                }
+                fail no("$value does not stand for a clip made by an earlier step")
+            }
+            v.clone()
+        }
+        std.json.Value.List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { out.push(refer(items[i].clone(), made.clone())?) }
+            std.json.Value.List { items: out }
+        }
+        std.json.Value.Object { keys, values } => {
+            let ks: buf<str> = std.buf.new()
+            let vs: buf<std.json.Value> = std.buf.new()
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(refer(values[i].clone(), made.clone())?)
+            }
+            std.json.Value.Object { keys: ks, values: vs }
+        }
+        _ => v.clone()
+    }
+}
+
+/// True for tools that edit the project (and so take part in `edit_batch`).
+pub fn is_edit_tool(name: str) -> bool {
+    let defs = tool_defs()
+    for i in 0..defs.len() {
+        if defs[i].name == name && defs[i].kind == ToolKind.Edit { return true }
+    }
+    false
+}
+
+priv fn run_edit(mut p: Project, name: str, a: std.json.Value) -> str fails { Fail } {
+    match name {
+        "add_clip" => t_add_clip(mut p, a)?
+        "add_title" => t_add_title(mut p, a)?
+        "add_captions" => t_add_captions(mut p, a)?
+        "add_shape" => t_add_shape(mut p, a)?
+        "update_clips" => t_update_clips(mut p, a)?
+        "trim_clip" => t_trim_clip(mut p, a)?
+        "split_clips" => t_split_clips(mut p, a)?
+        "delete_clips" => t_delete_clips(mut p, a)?
+        "set_keyframes" => t_set_keyframes(mut p, a)?
+        "speed_curve" => t_speed_curve(mut p, a)?
+        "apply_look" => t_apply_look(mut p, a)?
+        "set_transition" => t_set_transition(mut p, a)?
+        "set_markers" => t_set_markers(mut p, a)?
+        "set_project" => t_set_project(mut p, a)?
+        "update_track" => t_update_track(mut p, a)?
+        "edit_batch" => t_edit_batch(mut p, a)?
+        _ => fail no("Unknown tool $name")
+    }
+}
+
+priv fn tool_schema(name: str) -> Option<std.json.Value> {
+    let defs = tool_defs()
+    for i in 0..defs.len() {
+        if defs[i].name == name {
+            let parsed: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(defs[i].schema)? }
+            return match parsed {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn t_edit_batch(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let made: Vec<Option<u64>> = []
+    let results: Vec<str> = []
+    let steps = jitems(jget(a, "steps"))
+    for n in 0..steps.len() {
+        let label = n + 1
+        let name = js(steps[n], "tool") ?? ""
+        if name == "edit_batch" { fail no("edit_batch cannot contain itself") }
+        let schema = tool_schema(name) ?? { fail no("Step $label: there is no tool called \"$name\"") }
+        if !is_edit_tool(name) { fail no("Step $label: $name is not an editing tool, so call it by itself") }
+        let args = refer(jget(steps[n], "arguments"), made.clone()) catch { Fail { msg } => fail no("Step $label: $msg") }
+        if check_args(args.clone(), schema, "") is .Some(e) { fail no("Step $label ($name): $e. Nothing was changed.") }
+        let out = run_edit(mut p, name, args) catch { Fail { msg } => fail no("Step $label ($name): $msg. Nothing was changed.") }
+        // The id made by a step, when it made one, is what "$n" refers to.
+        let id: Option<u64> = .None
+        let parsed: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(out)? }
+        if parsed is .Ok(v) { id = ji(v, "id") }
+        made.push(id)
+        results.push(out)
+    }
+    jobj([("steps", jarr(results))])
+}
+
+// ---------------------------------------------------------------- media and files
+
+priv fn ext_of(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    let parts = low.split(".")
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn file_name(path: str) -> str {
+    let n = path.replace("\\", "/")
+    let parts = n.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn kind_of_ext(e: str) -> Option<MediaKind> {
+    match e {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tga" | "tif" | "tiff" | "qoi" | "ppm" => .Some(MediaKind.Image)
+        "wav" | "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" => .Some(MediaKind.Audio)
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "wmv" | "mts" | "flv" => .Some(MediaKind.Video)
+        _ => .None
+    }
+}
+
+priv fn import_media(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let paths = jitems(jget(a, "paths"))
+    let info = jget(a, "info")
+    let ids: Vec<str> = []
+    let notes: Vec<str> = []
+    for i in 0..paths.len() {
+        let path = (paths[i].as_str() ?? "").clone()
+        let present = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !present { fail no("There is no file at \"$path\"") }
+        let ext = ext_of(path)
+        if ext == "srt" {
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => fail no("Could not read \"$path\"")
+                std.Malformed { .. } => fail no("\"$path\" is not text")
+            }
+            let cues = parse_srt(text)
+            if cues.len() == 0 { fail no("No subtitles were found in \"$path\"") }
+            let st = title_preset("Caption") ?? text_default()
+            let t = e.p.add_track(TrackKind.Video)
+            e.p.tracks[t].name = "Captions"
+            for k in 0..cues.len() {
+                let x = e.p.frames(cues[k].a)
+                let y = std.num.max(e.p.frames(cues[k].b), x + 1)
+                let id = e.p.id()
+                let c = clip_new(id, "Caption", Src.Text { style: TextStyle { text: cues[k].text.clone(), caption: true, ..st.clone() } }, x, y - x)
+                c.props.v[P_POS_Y] = 38.0
+                let _i = e.p.insert(t, c)
+            }
+            notes.push("${file_name(path)}: ${cues.len()} captions on track \"Captions\"")
+            continue
+        }
+        let kind = kind_of_ext(ext) ?? { fail no("\"${file_name(path)}\" is not a video, picture or sound file this editor knows") }
+        let meta = jget(info, path)
+        let id = e.p.id()
+        let pr = probe(path) ?? Probe { dur: 0.0, w: 0, h: 0, fps: 30.0, has_audio: false, has_video: false, codec: "" }
+        let m = Media {
+            id, path: path.clone(), name: file_name(path), kind,
+            dur: jf(meta, "duration") ?? pr.dur, w: (jf(meta, "width") ?? pr.w.to_f64()).to_u32(), h: (jf(meta, "height") ?? pr.h.to_f64()).to_u32(),
+            fps: jf(meta, "fps") ?? pr.fps, has_audio: jb(meta, "has_audio") ?? (pr.has_audio || kind == MediaKind.Audio),
+            codec: pr.codec.clone(), hdr: false, proxy: .None, missing: false,
+        }
+        if kind != MediaKind.Image && m.dur <= 0.0 {
+            fail no("\"${m.name}\": ffprobe could not read this ${media_word(kind)} file (is ffmpeg installed?). Pass info with \"${path}\": {\"duration\": seconds, \"width\": .., \"height\": .., \"fps\": ..}.")
+        }
+        if kind == MediaKind.Video && (m.w == 0 || m.h == 0) { fail no("\"${m.name}\": give width and height in info") }
+        if kind == MediaKind.Image && (m.w == 0 || m.h == 0) {
+            m.w = e.p.w
+            m.h = e.p.h
+            notes.push("${m.name}: picture size assumed to be the project size; pass width and height in info to set it")
+        }
+        e.p.media.push(m)
+        ids.push("$id")
+    }
+    e.dirty = true
+    let o: Vec<(str, str)> = [("media_ids", jarr(ids))]
+    if notes.len() > 0 { o.push(("notes", name_list(notes))) }
+    jobj(o)
+}
+
+priv fn project_file(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let action = js(a, "action") ?? { fail no("\"action\" is needed") }
+    let discard = jb(a, "discard_changes") ?? false
+    let path = js(a, "path")
+    if action == "save" {
+        let target = match path {
+            .Some(p) => p.clone()
+            .None => match e.path {
+                .Some(p) => p.clone()
+                .None => fail no("This project has no file yet. Give a full path ending in .snip.")
+            }
+        }
+        if ext_of(target) != "snip" { fail no("Project files end in .snip") }
+        let same = match e.path {
+            .Some(p) => p == target
+            .None => false
+        }
+        let exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+        if exists && !same && !(jb(a, "overwrite") ?? false) {
+            fail no("\"$target\" already exists. Ask the person, then set overwrite to true, or choose another path.")
+        }
+        project_save(e.p, target) catch { std.sys.IoError { .. } => fail no("Could not write \"$target\"") }
+        e.path = .Some(target.clone())
+        e.dirty = false
+        return jobj([("saved", jq(target))])
+    }
+    if e.dirty && !discard {
+        fail no("The project has unsaved changes. Save it first, or ask the person and set discard_changes to true.")
+    }
+    if action == "new" {
+        e.p = project_new()
+        e.path = .None
+        e.hist = history_new()
+        e.sel = []
+        e.head = 0.0
+        e.dirty = false
+        return jobj([("ok", "true")])
+    }
+    let target = (path ?? { fail no("\"path\" is needed to open a project") }).clone()
+    let loaded = project_load(target) catch {
+        std.sys.IoError { .. } => fail no("Could not read \"$target\"")
+        std.Malformed { .. } => fail no("\"$target\" is not a project file")
+        std.json.Bad { .. } => fail no("\"$target\" is not a project file")
+    }
+    for m in 0..loaded.media.len() {
+        loaded.media[m].missing = !(std.sys.Fs.exists(loaded.media[m].path) catch { std.sys.IoError { .. } => false })
+    }
+    e.p = loaded
+    e.path = .Some(target.clone())
+    e.hist = history_new()
+    e.sel = []
+    e.head = 0.0
+    e.dirty = false
+    jobj([("ok", "true"), ("duration", jn(e.p.secs(e.p.len())))])
+}
+
+// ---------------------------------------------------------------- entry point
+
+/// Runs one tool call. Mistakes in the arguments come back as an error result for the AI to read;
+/// a failed edit leaves the project untouched.
+pub fn call_tool(mut e: Engine, name: str, args_text: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let defs = tool_defs()
+    let def_ix: Option<u64> = .None
+    for i in 0..defs.len() {
+        if defs[i].name == name { def_ix = .Some(i) }
+    }
+    let di = def_ix ?? { return ToolOut { ok: false, text: "Unknown tool: $name" } }
+    let a = std.json.Value.parse(if args_text.trim().is_empty() { "{}" } else { args_text }) catch {
+        std.json.Bad { .. } => return ToolOut { ok: false, text: "The arguments are not valid JSON" }
+    }
+    let schema = tool_schema(name) ?? { return ToolOut { ok: false, text: "Internal error: bad schema for $name" } }
+    if check_args(a.clone(), schema, "") is .Some(msg) { return ToolOut { ok: false, text: msg } }
+    let def = defs[di].clone()
+    let result: Result<str, Fail> = try { run_tool(mut e, def, a)? }
+    match result {
+        .Ok(t) => ToolOut { ok: true, text: t }
+        .Err(f) => ToolOut { ok: false, text: f.msg.clone() }
+    }
+}
+
+priv fn run_tool(mut e: Engine, def: ToolDef, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail } {
+    match def.name {
+        "get_project" => describe(e)
+        "list_options" => options(js(a, "only"))?
+        "import_media" => {
+            let snapshot = e.p.clone()
+            let out = import_media(mut e, a) catch { Fail { msg } => {
+                e.p = snapshot
+                fail no(msg)
+            } }
+            e.hist.push(snapshot)
+            out
+        }
+        "playhead" => {
+            if jf(a, "time") is .Some(t) {
+                if t < 0.0 { fail no("\"time\" cannot be negative") }
+                e.head = t
+            }
+            if jget(a, "select").is_array() {
+                let ids = jids(jget(a, "select"))
+                for i in 0..ids.len() { find_clip(e.p, ids[i])? }
+                e.sel = ids
+            }
+            let sel: Vec<str> = []
+            for i in 0..e.sel.len() { sel.push("${e.sel[i]}") }
+            jobj([("playhead", jn(e.head)), ("selection", jarr(sel))])
+        }
+        "undo" => {
+            let n = ji(a, "steps") ?? 1
+            let done: u64 = 0
+            for _ in 0..n {
+                match e.hist.undo_step(e.p.clone()) {
+                    .Some(prev) => {
+                        e.p = prev
+                        done += 1
+                    }
+                    .None => break
+                }
+            }
+            if done == 0 { fail no("There is nothing to undo") }
+            e.dirty = true
+            jobj([("undone", "$done"), ("can_undo", if e.hist.can_undo() { "true" } else { "false" }), ("can_redo", if e.hist.can_redo() { "true" } else { "false" })])
+        }
+        "redo" => {
+            let n = ji(a, "steps") ?? 1
+            let done: u64 = 0
+            for _ in 0..n {
+                match e.hist.redo_step(e.p.clone()) {
+                    .Some(next) => {
+                        e.p = next
+                        done += 1
+                    }
+                    .None => break
+                }
+            }
+            if done == 0 { fail no("There is nothing to redo") }
+            e.dirty = true
+            jobj([("redone", "$done"), ("can_undo", if e.hist.can_undo() { "true" } else { "false" }), ("can_redo", if e.hist.can_redo() { "true" } else { "false" })])
+        }
+        "project_file" => project_file(mut e, a)?
+        "export" => t_export(mut e, a)?
+        "get_status" => t_get_status(mut e, a)?
+        "cancel_export" => t_cancel_export(mut e, a)?
+        "preview_frame" => t_preview_frame(mut e, a)?
+        "remove_silence" => media_edit(mut e, a, def.name)?
+        "mark_beats" => media_edit(mut e, a, def.name)?
+        "detect_scenes" => media_edit(mut e, a, def.name)?
+        "reverse_clip" => media_edit(mut e, a, def.name)?
+        _ => {
+            // Editing tools: one undo step, and a failure changes nothing.
+            let snapshot = e.p.clone()
+            let out = run_edit(mut e.p, def.name, a) catch { Fail { msg } => {
+                e.p = snapshot
+                fail no(msg)
+            } }
+            e.hist.push(snapshot)
+            e.dirty = true
+            out
+        }
+    }
+}

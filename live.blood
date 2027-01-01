@@ -1,0 +1,92 @@
+/// The link between the open window and a running `--mcp` process. Both sit in different
+/// processes, so they talk through three small files in the temp folder: a heartbeat the window
+/// refreshes, a request the AI side writes, and the window's answer.
+namespace snip
+
+priv fn root() -> str needs { std.sys.Env } {
+    let t = (std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMPDIR") ?? ".").replace("\\", "/")
+    "${t}/snip-live"
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn drop(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+}
+
+// ---------------------------------------------------------------- window side
+
+/// Tells AI processes the window is open. Call a few times a second.
+pub fn live_heartbeat() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let d = root()
+    std.sys.Fs.make_dir_all(d) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.write_atomic("${d}/beat.txt", "${now_ms()}") catch { std.sys.IoError { .. } => () }
+}
+
+/// Marks the window as closed.
+pub fn live_close() needs { std.sys.Fs, std.sys.Env } {
+    drop("${root()}/beat.txt")
+}
+
+/// A tool call waiting for the window.
+pub struct LiveReq {
+    pub id: str
+    pub name: str
+    pub args: str
+}
+
+/// Takes the waiting request, if any.
+pub fn live_take() -> Option<LiveReq> needs { std.sys.Fs, std.sys.Env } {
+    let path = "${root()}/req.json"
+    let text = read_or_empty(path)
+    if text.len() == 0 { return .None }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    drop(path)
+    .Some(LiveReq { id: (js(v, "id") ?? "").clone(), name: (js(v, "name") ?? "").clone(), args: (js(v, "args") ?? "{}").clone() })
+}
+
+/// Answers a request.
+pub fn live_respond(id: str, ok: bool, text: str) needs { std.sys.Fs, std.sys.Env } {
+    let body = jobj([("id", jq(id)), ("ok", if ok { "true" } else { "false" }), ("text", jq(text))])
+    std.sys.Fs.write_atomic("${root()}/res.json", body) catch { std.sys.IoError { .. } => () }
+}
+
+// ---------------------------------------------------------------- AI side
+
+/// True when a window refreshed its heartbeat in the last 2 seconds.
+pub fn live_up() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let t = read_or_empty("${root()}/beat.txt")
+    let v = std.num.parse_i64(t.trim()) ?? 0
+    v > 0 && now_ms() - v < 2000
+}
+
+/// Sends a tool call to the window and waits for the answer (up to 2 minutes).
+pub fn live_call(name: str, args: str) -> Option<ToolOut> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let d = root()
+    let id = "${std.time.wall_ns()}"
+    let body = jobj([("id", jq(id)), ("name", jq(name)), ("args", jq(args))])
+    drop("${d}/res.json")
+    std.sys.Fs.write_atomic("${d}/req.json", body) catch { std.sys.IoError { .. } => return .None }
+    let waited: i64 = 0
+    while waited < 120000 {
+        std.time.sleep(std.time.millis(40))
+        waited += 40
+        let t = read_or_empty("${d}/res.json")
+        if t.len() > 0 {
+            let v = std.json.Value.parse(t) catch { std.json.Bad { .. } => continue }
+            if (js(v, "id") ?? "") == id {
+                drop("${d}/res.json")
+                return .Some(ToolOut { ok: jb(v, "ok") ?? false, text: (js(v, "text") ?? "").clone() })
+            }
+        }
+        if waited % 1000 == 0 && !live_up() { drop("${d}/req.json"); return .None }
+    }
+    .None
+}

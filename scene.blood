@@ -1,0 +1,306 @@
+/// Turns the project at one moment into a flat list of things to draw. Preview and export
+/// share this, so they always match.
+namespace snip
+
+/// What a layer draws.
+pub enum Content {
+    /// `mix`: make in-between pictures (0 no, 1 blend, 2 follow the motion).
+    Media { id: u64, path: str, t: f64, step: f64, still: bool, mix: u8 }
+    /// Text, with how many characters are visible (typewriter).
+    Text { style: TextStyle, visible: u64 }
+    Solid { c: Vec<f64> }
+    Gradient { a: Vec<f64>, b: Vec<f64> }
+    /// Whatever has been drawn so far (adjustment layers).
+    Canvas
+}
+
+/// One thing to draw, with every parameter already evaluated at this moment.
+pub struct Layer {
+    pub clip: u64
+    pub content: Content
+    pub p: Vec<f64>
+    pub w: f64
+    pub h: f64
+    pub blend: Blend
+    pub mask: MaskShape
+    pub mask_invert: bool
+    pub flip_h: bool
+    pub flip_v: bool
+    pub fill: bool
+    pub bg_fill: BgFill
+    pub key_color: Option<Rgba>
+    pub lut: Option<str>
+    pub time: f64
+    pub wipe: f64
+}
+
+/// A layer, or a transition between two layers.
+pub enum Item {
+    One { layer: Layer }
+    Trans { a: Option<Layer>, b: Option<Layer>, kind: TransKind, p: f64 }
+}
+
+/// Parameter `p` of a layer.
+pub fn Layer.g(l: Layer, p: u64) -> f64 { l.p[p] }
+
+/// Size in pixels on a canvas of `cw` x `ch`.
+pub fn Layer.px_size(l: Layer, cw: f64, ch: f64) -> (f64, f64) {
+    let s = l.p[P_SCALE] / 100.0
+    match l.content {
+        Content.Media { .. } => {
+            let a = cw / std.num.max(l.w, 1.0)
+            let b = ch / std.num.max(l.h, 1.0)
+            let k = (if l.fill { std.num.max(a, b) } else { std.num.min(a, b) }) * s
+            (l.w * k, l.h * k)
+        }
+        _ => (cw * s, ch * s)
+    }
+}
+
+priv fn rgba_f(c: Rgba) -> Vec<f64> {
+    [c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0, c.a.to_f64() / 255.0]
+}
+
+priv fn hash01(x: f64, seed: f64) -> f64 {
+    std.f64.abs(std.f64.fract(std.f64.sin(x * 127.1 + seed * 311.7) * 43758.547))
+}
+
+/// Smooth value noise in -1..1.
+pub fn noise(t: f64, seed: f64) -> f64 {
+    let i = std.f64.floor(t)
+    let f = std.f64.fract(t)
+    let s = f * f * (3.0 - 2.0 * f)
+    (hash01(i, seed) + (hash01(i + 1.0, seed) - hash01(i, seed)) * s) * 2.0 - 1.0
+}
+
+/// `t` runs 0 (fully gone) to 1 (fully there).
+priv fn animate(mut l: Layer, a: Anim, t0: f64, out: bool) {
+    let t = std.f64.clamp(t0, 0.0, 1.0)
+    let u = 1.0 - t
+    let e = 1.0 - u * u * u
+    let k = 1.0 - e
+    let dir = if out { -1.0 } else { 1.0 }
+    match a {
+        Anim.Off => ()
+        Anim.Fade => l.p[P_OPACITY] *= t
+        Anim.SlideLeft => {
+            l.p[P_POS_X] += 110.0 * k * dir
+            l.p[P_OPACITY] *= std.num.min(t * 3.0, 1.0)
+        }
+        Anim.SlideRight => {
+            l.p[P_POS_X] -= 110.0 * k * dir
+            l.p[P_OPACITY] *= std.num.min(t * 3.0, 1.0)
+        }
+        Anim.SlideUp => {
+            l.p[P_POS_Y] += 40.0 * k * dir
+            l.p[P_OPACITY] *= t
+        }
+        Anim.SlideDown => {
+            l.p[P_POS_Y] -= 40.0 * k * dir
+            l.p[P_OPACITY] *= t
+        }
+        Anim.Grow => l.p[P_SCALE] *= std.num.max(e, 0.001)
+        Anim.Shrink => {
+            l.p[P_SCALE] *= 1.0 + 1.5 * k
+            l.p[P_OPACITY] *= t
+        }
+        Anim.Pop => {
+            let c = 2.2
+            let w = t - 1.0
+            l.p[P_SCALE] *= std.num.max(1.0 + (c + 1.0) * w * w * w + c * w * w, 0.001)
+            l.p[P_OPACITY] *= std.num.min(t * 4.0, 1.0)
+        }
+        Anim.Spin => {
+            l.p[P_ROT] -= 360.0 * k * dir
+            l.p[P_SCALE] *= std.num.max(e, 0.001)
+        }
+        Anim.Drop => l.p[P_POS_Y] -= 120.0 * (1.0 - (if out { t * t } else { bounce(t) }))
+        Anim.Blur => {
+            l.p[P_BLUR] = std.num.min(l.p[P_BLUR] + 80.0 * k, 100.0)
+            l.p[P_OPACITY] *= t
+        }
+        Anim.Wipe => l.wipe = std.num.min(l.wipe, e * 1.04)
+        Anim.Flicker => {
+            if t < 1.0 { l.p[P_OPACITY] *= if noise(t * 17.0, 3.0) + t * 1.6 > 0.55 { 1.0 } else { 0.12 } }
+        }
+        Anim.Typewriter => {
+            match l.content {
+                Content.Text { style, visible } => {
+                    let n: u64 = 0
+                    for _ch in style.text.chars() { n += 1 }
+                    let total = n.to_f64()
+                    let shown = std.f64.round(total * t).to_u64()
+                    l.content = Content.Text { style: style.clone(), visible: std.num.min(visible, shown) }
+                }
+                _ => l.p[P_OPACITY] *= t
+            }
+        }
+    }
+}
+
+/// The layer a clip contributes at timeline frame `f`, or `None` when it is not visible.
+pub fn layer_of(p: Project, c: Clip, f: f64) -> Option<Layer> {
+    let fps = p.fps()
+    let lf = f - c.start.to_f64()
+    let content: Content = Content.Canvas
+    let w = p.w.to_f64()
+    let h = p.h.to_f64()
+    match c.src {
+        Src.Media { id } => {
+            let mi = p.media_ix(id) ?? { return .None }
+            let m = p.media[mi].clone()
+            if m.missing || m.kind == MediaKind.Audio { return .None }
+            let is_img = m.kind == MediaKind.Image
+            let t = if is_img { 0.0 } else { std.f64.clamp(c.src_time(f, fps), 0.0, std.num.max(m.dur - 0.5 / std.num.max(m.fps, 1.0), 0.0)) }
+            // Only when slowed down far enough that the camera did not record a picture for every frame.
+            let rate = c.rate(lf)
+            let slow = !c.freeze && m.kind == MediaKind.Video && rate < 0.999 && rate / fps < 0.97 / std.num.max(m.fps, 1.0)
+            let mix: u8 = if slow { match c.slowmo { SlowMo.Off => 0, SlowMo.Blend => 1, SlowMo.Smooth => 2 } } else { 0 }
+            content = Content.Media { id, path: m.edit_path(), t, step: if c.freeze { 1.0 } else { rate / fps }, still: is_img, mix }
+            w = m.w.to_f64()
+            h = m.h.to_f64()
+        }
+        Src.Text { style } => {
+            if style.text.trim().is_empty() { return .None }
+            content = Content.Text { style: style.clone(), visible: std.u64.MAX }
+        }
+        Src.Solid { c: col } => content = Content.Solid { c: rgba_f(col) }
+        Src.Gradient { a, b } => content = Content.Gradient { a: rgba_f(a), b: rgba_f(b) }
+        Src.Adjust => content = Content.Canvas
+    }
+    let time = lf / fps
+    let l = Layer {
+        clip: c.id, content, p: c.props.eval(lf), w, h, blend: c.blend, mask: c.mask, mask_invert: c.mask_invert,
+        flip_h: c.flip_h, flip_v: c.flip_v, fill: c.fill, bg_fill: c.bg_fill, key_color: c.key_color, lut: c.lut.clone(),
+        time, wipe: 2.0,
+    }
+    let left = c.len.to_f64() - lf
+    if c.fade_in > 0 && lf < c.fade_in.to_f64() {
+        l.p[P_OPACITY] *= std.f64.clamp((lf + 0.5) / c.fade_in.to_f64(), 0.0, 1.0)
+    }
+    if c.fade_out > 0 && left < c.fade_out.to_f64() {
+        l.p[P_OPACITY] *= std.f64.clamp((left - 0.5) / c.fade_out.to_f64(), 0.0, 1.0)
+    }
+    if c.anim_in != Anim.Off && lf < c.anim_in_len.to_f64() {
+        animate(mut l, c.anim_in, (lf + 0.5) / std.num.max(c.anim_in_len, 1).to_f64(), false)
+    }
+    if c.anim_out != Anim.Off && left < c.anim_out_len.to_f64() {
+        animate(mut l, c.anim_out, (left - 0.5) / std.num.max(c.anim_out_len, 1).to_f64(), true)
+    }
+    match c.anim_loop {
+        LoopAnim.Off => ()
+        LoopAnim.Pulse => l.p[P_SCALE] *= 1.0 + 0.05 * std.f64.sin(time * 5.0)
+        LoopAnim.Float => l.p[P_POS_Y] += 2.0 * std.f64.sin(time * 2.2)
+        LoopAnim.Swing => l.p[P_ROT] += 5.0 * std.f64.sin(time * 3.0)
+        LoopAnim.Shake => {
+            l.p[P_POS_X] += noise(time * 18.0, 1.0) * 0.8
+            l.p[P_POS_Y] += noise(time * 18.0, 2.0) * 0.8
+        }
+        LoopAnim.Blink => {
+            if std.f64.fract(time * 2.0) > 0.6 { l.p[P_OPACITY] = 0.0 }
+        }
+        LoopAnim.Spin => l.p[P_ROT] += time * 90.0
+    }
+    let sh = l.p[P_SHAKE] / 100.0
+    if sh > 0.0 {
+        l.p[P_POS_X] += noise(time * 9.0, 4.0) * 3.0 * sh
+        l.p[P_POS_Y] += noise(time * 9.0, 5.0) * 3.0 * sh
+        l.p[P_ROT] += noise(time * 7.0, 6.0) * 1.6 * sh
+        l.p[P_SCALE] *= 1.0 + 0.07 * sh
+    }
+    let pu = l.p[P_PULSE] / 100.0
+    if pu > 0.0 { l.p[P_SCALE] *= 1.0 + 0.22 * pu * std.f64.exp(-std.f64.fract(time * 2.0) * 5.0) }
+    let st = l.p[P_STROBE] / 100.0
+    if st > 0.0 && std.f64.fract(time * 8.0) > 0.5 { l.p[P_OPACITY] *= 1.0 - st }
+    if l.p[P_OPACITY] > 0.05 { .Some(l) } else { .None }
+}
+
+/// A transition window: kind, start, end (in timeline frames) and the clip before it on the track.
+pub struct TransWindow {
+    pub kind: TransKind
+    pub a: f64
+    pub b: f64
+    pub prev: Option<u64>
+}
+
+/// The stretch of time a transition at the start of clip `ci` covers.
+pub fn trans_window(t: Track, ci: u64) -> Option<TransWindow> {
+    let c = t.clips[ci].clone()
+    let tr = c.trans ?? { return .None }
+    let prev: Option<u64> = t.prev_touching(c.id, c.start)
+    if prev is .Some(pi) {
+        if t.clips[pi].disabled { prev = .None }
+    }
+    let len = std.num.clamp(tr.len, 2, std.num.max(c.len, 2)).to_f64()
+    match prev {
+        .Some(pi) => {
+            let l2 = std.num.min(len, t.clips[pi].len.to_f64() * 1.5)
+            .Some(TransWindow { kind: tr.kind, a: c.start.to_f64() - l2 / 2.0, b: c.start.to_f64() + l2 / 2.0, prev })
+        }
+        .None => .Some(TransWindow { kind: tr.kind, a: c.start.to_f64(), b: c.start.to_f64() + len, prev: .None })
+    }
+}
+
+/// Everything visible at timeline position `f` (in frames), bottom to top.
+pub fn scene_build(p: Project, f: f64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for ti in 0..p.tracks.len() {
+        let t = p.tracks[ti].clone()
+        if t.kind != TrackKind.Video || t.hidden { continue }
+        // First clip whose end is after f.
+        let i: u64 = 0
+        while i < t.clips.len() && t.clips[i].end().to_f64() <= f { i += 1 }
+        let done = false
+        let from = if i > 0 { i - 1 } else { 0 }
+        let upto = std.num.min(from + 3, t.clips.len())
+        for ci in from..upto {
+            if t.clips[ci].disabled { continue }
+            if trans_window(t, ci) is .Some(w) {
+                if f >= w.a && f < w.b {
+                    let la: Option<Layer> = match w.prev {
+                        .Some(pi) => layer_of(p, t.clips[pi].clone(), f)
+                        .None => .None
+                    }
+                    let lb = layer_of(p, t.clips[ci].clone(), f)
+                    out.push(Item.Trans { a: la, b: lb, kind: w.kind, p: (f + 0.5 - w.a) / (w.b - w.a) })
+                    done = true
+                    break
+                }
+            }
+        }
+        if done { continue }
+        if i < t.clips.len() {
+            let c = t.clips[i].clone()
+            if c.start.to_f64() <= f && !c.disabled {
+                if layer_of(p, c, f) is .Some(l) { out.push(Item.One { layer: l }) }
+            }
+        }
+    }
+    out
+}
+
+/// Layers of clips that will start within `ahead` frames, so their files can be opened early.
+pub fn scene_upcoming(p: Project, f: f64, ahead: f64) -> Vec<Layer> {
+    let v: Vec<Layer> = []
+    let fps = p.fps()
+    for ti in 0..p.tracks.len() {
+        let t = p.tracks[ti].clone()
+        if t.kind != TrackKind.Video || t.hidden { continue }
+        for i in 0..t.clips.len() {
+            let c = t.clips[i].clone()
+            let w = match trans_window(t, i) {
+                .Some(tw) => tw.a
+                .None => c.start.to_f64()
+            }
+            if w > f && w <= f + ahead && !c.disabled && c.media() is .Some(_) {
+                // A plain cut in one continuous file needs nothing extra.
+                if i > 0 {
+                    let q = t.clips[i - 1].clone()
+                    if q.end() == c.start && q.src == c.src && (q.ramp.len() == 0) == (c.ramp.len() == 0) && q.speed == c.speed && std.f64.abs(q.src_time(c.start.to_f64(), fps) - c.in_s) < 0.05 { continue }
+                }
+                if layer_of(p, c, std.num.max(w, c.start.to_f64())) is .Some(l) { v.push(l) }
+            }
+        }
+    }
+    v
+}

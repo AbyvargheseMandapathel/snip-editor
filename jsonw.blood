@@ -1,0 +1,136 @@
+/// Small helpers for reading tool arguments (`std.json.Value`) and writing JSON results.
+namespace snip
+
+/// A failed tool call: a message written for the AI reading it.
+pub struct Fail {
+    pub msg: str
+}
+
+/// Shorthand for building a failure.
+pub fn no(msg: str) -> Fail { Fail { msg: msg.clone() } }
+
+/// Number argument `k`, when present and numeric.
+pub fn jf(a: std.json.Value, k: str) -> Option<f64> {
+    let v = a.get_view(k) ?? { return .None }
+    v.as_f64()
+}
+
+/// Text argument `k`.
+pub fn js(a: std.json.Value, k: str) -> Option<str> {
+    let v = a.get_view(k) ?? { return .None }
+    v.as_str()
+}
+
+/// Flag argument `k`.
+pub fn jb(a: std.json.Value, k: str) -> Option<bool> {
+    let v = a.get_view(k) ?? { return .None }
+    v.as_bool()
+}
+
+/// Whole-number argument `k` (ids), read through f64 so `12.0` works too.
+pub fn ji(a: std.json.Value, k: str) -> Option<u64> {
+    let v = a.get_view(k) ?? { return .None }
+    let x = v.as_f64() ?? { return .None }
+    if x < 0.0 { return .None }
+    .Some(x.to_u64())
+}
+
+/// Member `k` (or `Null`).
+pub fn jget(a: std.json.Value, k: str) -> std.json.Value {
+    let v = a.get_view(k) ?? { return std.json.Value.Null }
+    v.to_owned()
+}
+
+/// Items of an array value (empty when it is not an array).
+pub fn jitems(a: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !a.is_array() { return out }
+    for i in 0..a.len() {
+        let v = a.at_view(i) ?? { continue }
+        out.push(v.to_owned())
+    }
+    out
+}
+
+/// Ids in an array value.
+pub fn jids(a: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let items = jitems(a)
+    for i in 0..items.len() {
+        if items[i].as_f64() is .Some(x) { out.push(x.to_u64()) }
+    }
+    out
+}
+
+/// `text` as a quoted, escaped JSON string.
+pub fn jq(text: str) -> str { std.json.encode(text) }
+
+/// Rounds to three decimals.
+pub fn r3(v: f64) -> f64 { std.f64.round(v * 1000.0) / 1000.0 }
+
+/// A number as JSON text (whole numbers without a fraction).
+pub fn jn(v: f64) -> str {
+    let r = r3(v)
+    if r == std.f64.round(r) && std.f64.abs(r) < 1.0e15 {
+        let i = r.to_i64()
+        "$i"
+    } else {
+        "$r"
+    }
+}
+
+/// A list of ready JSON pieces as an array.
+pub fn jarr(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// Object from (key, ready JSON) pairs.
+pub fn jobj(pairs: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..pairs.len() { parts.push("${jq(pairs[i].0)}:${pairs[i].1}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Lowercase letters and digits only: `"Soft light"`, `soft_light` and `SoftLight` all match.
+pub fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let low = std.text.ascii_lower_str(s)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b >= 128 { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => low.clone() }
+}
+
+priv fn hexval(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u64()) }
+    if b >= 97 && b <= 102 { return .Some((b - 97).to_u64() + 10) }
+    if b >= 65 && b <= 70 { return .Some((b - 65).to_u64() + 10) }
+    .None
+}
+
+/// `#RRGGBB` or `#RRGGBBAA` as a colour.
+pub fn colour(s: str) -> Rgba fails { Fail } {
+    let h = s.trim().replace("#", "")
+    if h.len() != 6 && h.len() != 8 { fail no("\"$s\" is not a colour. Write it as #RRGGBB") }
+    let vals: Vec<u8> = []
+    let i: u64 = 0
+    while i + 2 <= h.len() {
+        let hi = hexval(h.byte(i)) ?? { fail no("\"$s\" is not a colour. Write it as #RRGGBB") }
+        let lo = hexval(h.byte(i + 1)) ?? { fail no("\"$s\" is not a colour. Write it as #RRGGBB") }
+        vals.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    Rgba { r: vals[0], g: vals[1], b: vals[2], a: if vals.len() == 4 { vals[3] } else { 255 } }
+}
+
+priv fn hex2(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (n / 16).to_u64()
+    let lo = (n % 16).to_u64()
+    "${digits[hi..(hi + 1)]}${digits[lo..(lo + 1)]}"
+}
+
+/// Colour as `#RRGGBB` (or with alpha when it is not opaque).
+pub fn hex(c: Rgba) -> str {
+    let base = "#${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}"
+    if c.a == 255 { base } else { "${base}${hex2(c.a)}" }
+}

@@ -1,0 +1,704 @@
+/// Turns a project into an ffmpeg filter graph: every clip becomes a layer with its crop, fit,
+/// colour, effects, masks, animation and opacity, laid over the background in track order, and the
+/// sound of every clip is mixed. The same graph serves export and single-frame previews.
+namespace snip
+
+/// A filter graph being written, with a counter for fresh stream names.
+pub struct GB {
+    pub s: str
+    pub n: u64
+    pub notes: Vec<str>
+}
+
+priv fn gb_new() -> GB { GB { s: "", n: 0, notes: [] } }
+
+/// A new stream name.
+priv fn GB.lbl(mut g: GB) -> str {
+    g.n += 1
+    "s${g.n}"
+}
+
+/// Writes `[ins]body[out];` with a fresh output name and answers that name.
+priv fn GB.add(mut g: GB, ins: str, body: str) -> str {
+    let o = g.lbl()
+    g.s = "${g.s}[${ins}]${body}[${o}];\n"
+    o
+}
+
+/// Writes a filter with no input.
+priv fn GB.src(mut g: GB, body: str) -> str {
+    let o = g.lbl()
+    g.s = "${g.s}${body}[${o}];\n"
+    o
+}
+
+priv fn GB.note(mut g: GB, t: str) {
+    if !g.notes.contains(t) { g.notes.push(t.clone()) }
+}
+
+// ---------------------------------------------------------------- numbers and text
+
+priv fn n4(v: f64) -> str {
+    let r = std.f64.round(v * 10000.0) / 10000.0
+    if r == std.f64.round(r) && std.f64.abs(r) < 1.0e12 {
+        let i = r.to_i64()
+        "$i"
+    } else {
+        "$r"
+    }
+}
+
+priv fn pn(v: f64) -> str { if v < 0.0 { "(${n4(v)})" } else { n4(v) } }
+
+priv fn hx2(n: u8) -> str {
+    let d = "0123456789abcdef"
+    let hi = (n / 16).to_u64()
+    let lo = (n % 16).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(d.byte(hi))
+    out.push_byte(d.byte(lo))
+    out.to_str() catch { std.Malformed { .. } => "00" }
+}
+
+priv fn hx(c: Rgba) -> str { "0x${hx2(c.r)}${hx2(c.g)}${hx2(c.b)}" }
+
+priv fn hxa(c: Rgba) -> str { "0x${hx2(c.r)}${hx2(c.g)}${hx2(c.b)}@${n4(c.a.to_f64() / 255.0)}" }
+
+/// Text safe inside single quotes in a filter graph and inside a drawtext value.
+priv fn esc_text(s: str) -> str {
+    let a = s.replace("\\", "\\\\").replace("%", "\\%").replace("'", "'\\\\\\''")
+    a.replace("\r", "")
+}
+
+priv fn esc_path(s: str) -> str {
+    s.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+}
+
+// ---------------------------------------------------------------- parameter expressions
+
+/// A parameter of a clip as an ffmpeg expression of time `t` (seconds from the start of the
+/// rendered window). Keyframes become a piecewise line.
+priv fn pexpr(c: Clip, id: u64, fps: f64, win0: f64) -> str {
+    let base = c.props.v[id]
+    let ks: Vec<Key> = []
+    for i in 0..c.props.keys.len() {
+        if c.props.keys[i].p == id { ks = c.props.keys[i].ks.clone() }
+    }
+    if ks.len() == 0 { return pn(base) }
+    let t0 = c.start.to_f64() / fps - win0
+    if ks.len() == 1 { return pn(ks[0].v) }
+    let n = ks.len()
+    let acc = pn(ks[n - 1].v)
+    let i = n - 1
+    while i > 0 {
+        let a = ks[i - 1]
+        let b = ks[i]
+        let ta = t0 + a.f.to_f64() / fps
+        let tb = t0 + b.f.to_f64() / fps
+        let span = std.f64.max(tb - ta, 0.001)
+        let step = match a.ease {
+            Ease.Hold => pn(a.v)
+            _ => "${pn(a.v)}+(${pn(b.v - a.v)})*(t-${pn(ta)})/${n4(span)}"
+        }
+        acc = "if(lt(t,${pn(tb)}),${step},${acc})"
+        i -= 1
+    }
+    "if(lt(t,${pn(t0 + ks[0].f.to_f64() / fps)}),${pn(ks[0].v)},${acc})"
+}
+
+priv fn keyed_any(c: Clip, id: u64) -> bool { c.props.keyed(id) }
+
+// ---------------------------------------------------------------- colour and effect filters
+
+priv fn tint_rgb(hue: f64, amt: f64) -> (f64, f64, f64) {
+    let h = hue * 3.14159265 / 180.0
+    let k = amt / 100.0 * 0.5
+    ((std.f64.cos(h)) * k, (std.f64.cos(h - 2.0943951)) * k, (std.f64.cos(h + 2.0943951)) * k)
+}
+
+/// Colour and tone filters that change only the pixels (safe to run on a whole picture).
+priv fn grade(c: Clip, at: f64) -> Vec<str> {
+    let p = c.props.eval(at)
+    let f: Vec<str> = []
+    let ex = p[P_EXPOSURE]
+    let co = p[P_CONTRAST]
+    let sa = p[P_SATURATION] + p[P_VIBRANCE] * 0.5
+    let hi = p[P_HIGHLIGHTS]
+    let sh = p[P_SHADOWS]
+    if ex != 0.0 || co != 0.0 || sa != 0.0 {
+        f.push("eq=brightness=${n4(ex / 250.0)}:contrast=${n4(1.0 + co / 100.0)}:saturation=${n4(std.f64.max(1.0 + sa / 100.0, 0.0))}")
+    }
+    if hi != 0.0 || sh != 0.0 || p[P_WHITES] != 0.0 || p[P_BLACKS] != 0.0 {
+        let lo = 0.0 + p[P_BLACKS] / 400.0 + sh / 600.0
+        let up = 1.0 + p[P_WHITES] / 400.0 + hi / 600.0
+        f.push("curves=all='0/${n4(std.f64.clamp(lo, 0.0, 0.4))} 0.25/${n4(std.f64.clamp(0.25 + sh / 500.0, 0.05, 0.5))} 0.75/${n4(std.f64.clamp(0.75 + hi / 500.0, 0.5, 0.95))} 1/${n4(std.f64.clamp(up, 0.6, 1.0))}'")
+    }
+    if p[P_FADE] > 0.0 { f.push("curves=all='0/${n4(p[P_FADE] / 100.0 * 0.3)} 1/1'") }
+    let tm = p[P_TEMP]
+    let tn = p[P_TINT]
+    if tm != 0.0 || tn != 0.0 { f.push("colorbalance=rm=${n4(tm / 250.0)}:bm=${n4(-tm / 250.0)}:gm=${n4(-tn / 250.0)}") }
+    if p[P_SHADOW_AMT] > 0.0 {
+        let t = tint_rgb(p[P_SHADOW_HUE], p[P_SHADOW_AMT])
+        f.push("colorbalance=rs=${n4(t.0)}:gs=${n4(t.1)}:bs=${n4(t.2)}")
+    }
+    if p[P_HIGH_AMT] > 0.0 {
+        let t = tint_rgb(p[P_HIGH_HUE], p[P_HIGH_AMT])
+        f.push("colorbalance=rh=${n4(t.0)}:gh=${n4(t.1)}:bh=${n4(t.2)}")
+    }
+    if p[P_HUE] != 0.0 { f.push("hue=h=${n4(p[P_HUE])}") }
+    f
+}
+
+/// Effects that work picture by picture with no extra streams.
+priv fn simple_fx(c: Clip, at: f64, g: GB) -> Vec<str> {
+    let p = c.props.eval(at)
+    let f: Vec<str> = []
+    if p[P_BLUR] > 0.0 { f.push("gblur=sigma=${n4(p[P_BLUR] / 4.0 + 0.1)}") }
+    if p[P_SHARPEN] > 0.0 { f.push("unsharp=5:5:${n4(p[P_SHARPEN] / 25.0)}:5:5:0") }
+    if p[P_PIXELATE] > 0.0 {
+        let k = 2.0 + p[P_PIXELATE] / 4.0
+        f.push("scale=iw/${n4(k)}:ih/${n4(k)},scale=iw*${n4(k)}:ih*${n4(k)}:flags=neighbor")
+    }
+    if p[P_HALFTONE] > 0.0 { f.push("scale=iw/6:ih/6,scale=iw*6:ih*6:flags=neighbor,eq=contrast=1.4") }
+    if p[P_RGB_SPLIT] > 0.0 { f.push("rgbashift=rh=${n4(-p[P_RGB_SPLIT] / 6.0)}:bh=${n4(p[P_RGB_SPLIT] / 6.0)}") }
+    if p[P_GLITCH] > 0.0 { f.push("rgbashift=rh=${n4(-p[P_GLITCH] / 5.0)}:bv=${n4(p[P_GLITCH] / 9.0)},noise=alls=${n4(p[P_GLITCH] / 4.0)}:allf=t") }
+    if p[P_VHS] > 0.0 { f.push("noise=alls=${n4(p[P_VHS] / 5.0)}:allf=t,rgbashift=rh=-2:bh=2,eq=saturation=0.85,gblur=sigma=0.7") }
+    if p[P_WAVE] > 0.0 {
+        let a = n4(p[P_WAVE] / 6.0)
+        f.push("geq=r='p(X+${a}*sin(Y/18+T*4),Y)':g='p(X+${a}*sin(Y/18+T*4),Y)':b='p(X+${a}*sin(Y/18+T*4),Y)':a='p(X+${a}*sin(Y/18+T*4),Y)'")
+    }
+    if p[P_FISHEYE] != 0.0 { f.push("lenscorrection=cx=0.5:cy=0.5:k1=${n4(-p[P_FISHEYE] / 140.0)}:k2=${n4(-p[P_FISHEYE] / 140.0)}") }
+    if p[P_POSTERIZE] > 0.0 {
+        let lv = 2.0 + (100.0 - p[P_POSTERIZE]) / 100.0 * 14.0
+        let s = n4(256.0 / lv)
+        f.push("lutrgb=r='trunc(val/${s})*${s}':g='trunc(val/${s})*${s}':b='trunc(val/${s})*${s}'")
+    }
+    if p[P_SKETCH] > 0.0 { f.push("edgedetect=mode=canny:low=0.08:high=0.22,negate,format=rgba") }
+    if p[P_INVERT] > 0.0 { f.push("negate") }
+    if p[P_GRAIN] > 0.0 { f.push("noise=alls=${n4(p[P_GRAIN] / 2.5)}:allf=t+u") }
+    if p[P_VIGNETTE] > 0.0 {
+        let ang = 1.5708 - p[P_VIGNETTE] / 100.0 * 1.2
+        f.push("vignette=angle=${n4(ang)}")
+    }
+    f
+}
+
+/// Effects that need two copies of the picture. Answers the new stream name.
+priv fn split_fx(mut g: GB, c: Clip, at: f64, inp: str) -> str {
+    let p = c.props.eval(at)
+    let cur = inp.clone()
+    if p[P_GLOW] > 0.0 {
+        let a = g.lbl()
+        let b = g.lbl()
+        g.s = "${g.s}[${cur}]split[${a}][${b}];\n"
+        let bl = g.add(b, "gblur=sigma=${n4(6.0 + p[P_GLOW] / 6.0)},eq=brightness=${n4(p[P_GLOW] / 400.0)}")
+        cur = g.add(a, "null")
+        let o = g.lbl()
+        g.s = "${g.s}[${cur}][${bl}]blend=all_mode=screen:all_opacity=${n4(std.f64.clamp(p[P_GLOW] / 100.0, 0.0, 1.0))}[${o}];\n"
+        cur = o
+    }
+    if p[P_MIRROR] > 50.0 || p[P_KALEIDO] > 50.0 {
+        let a = g.lbl()
+        let b = g.lbl()
+        g.s = "${g.s}[${cur}]split[${a}][${b}];\n"
+        let l = g.add(a, "crop=iw/2:ih:0:0")
+        let r = g.add(b, "crop=iw/2:ih:0:0,hflip")
+        let o = g.lbl()
+        g.s = "${g.s}[${l}][${r}]hstack[${o}];\n"
+        cur = o
+        if p[P_KALEIDO] > 50.0 {
+            let a2 = g.lbl()
+            let b2 = g.lbl()
+            g.s = "${g.s}[${cur}]split[${a2}][${b2}];\n"
+            let t = g.add(a2, "crop=iw:ih/2:0:0")
+            let u = g.add(b2, "crop=iw:ih/2:0:0,vflip")
+            let o2 = g.lbl()
+            g.s = "${g.s}[${t}][${u}]vstack[${o2}];\n"
+            cur = o2
+        }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------- masks
+
+/// A grey picture the size of the layer that is white where the picture shows.
+priv fn mask_source(mut g: GB, c: Clip, w: f64, h: f64, fps: f64, dur: f64, at: f64) -> str {
+    let p = c.props.eval(at)
+    let cx = w / 2.0 + p[P_MASK_X] / 100.0 * w / 2.0
+    let cy = h / 2.0 + p[P_MASK_Y] / 100.0 * h / 2.0
+    let rx = std.f64.max(p[P_MASK_W] / 100.0 * w / 2.0, 1.0)
+    let ry = std.f64.max(p[P_MASK_H] / 100.0 * h / 2.0, 1.0)
+    let a = p[P_MASK_ROT] * 3.14159265 / 180.0
+    let u = "((X-${n4(cx)})*cos(${n4(a)})+(Y-${n4(cy)})*sin(${n4(a)}))/${n4(rx)}"
+    let v = "(-(X-${n4(cx)})*sin(${n4(a)})+(Y-${n4(cy)})*cos(${n4(a)}))/${n4(ry)}"
+    let inside = match c.mask {
+        MaskShape.Rect => "lte(max(abs(${u}),abs(${v})),1)"
+        MaskShape.Ellipse => "lte(pow(${u},2)+pow(${v},2),1)"
+        MaskShape.Linear => "lt(${u},0)"
+        MaskShape.Band => "lte(abs(${v}),1)"
+        MaskShape.Heart => "lte(pow(pow(1.2*${u},2)+pow(-1.2*${v},2)-1,3)-pow(1.2*${u},2)*pow(-1.2*${v},3),0)"
+        MaskShape.Star => "lte(hypot(${u},${v}),0.45+0.55*pow(abs(cos(2.5*atan2(${v},${u}))),1.6))"
+        MaskShape.Off => "1"
+    }
+    let body = "color=c=black:s=${w.to_i64()}x${h.to_i64()}:r=${n4(fps)}:d=${n4(dur)},format=gray,geq=lum='if(${inside},255,0)'"
+    let feather = p[P_MASK_FEATHER]
+    let m = g.src(if feather > 0.0 { "${body},gblur=sigma=${n4(feather / 4.0)}" } else { body })
+    if c.mask_invert { g.add(m, "negate") } else { m }
+}
+
+// ---------------------------------------------------------------- one clip
+
+/// Where in the window a clip shows.
+priv struct Vis {
+    a: f64
+    b: f64
+}
+
+priv fn vis(c: Clip, fps: f64, w0: f64, w1: f64) -> Option<Vis> {
+    let a = std.f64.max(c.start.to_f64() / fps, w0)
+    let b = std.f64.min(c.end().to_f64() / fps, w1)
+    if b - a < 0.0005 { .None } else { .Some(Vis { a, b }) }
+}
+
+priv fn font_file(style: TextStyle) -> str needs { std.sys.Fs } {
+    let dir = "C:/Windows/Fonts/"
+    let base = if style.font != "" { std.text.ascii_lower_str(style.font.replace(" ", "")) } else { "arial" }
+    let suffix = if style.bold && style.italic { "bi" } else if style.bold { "bd" } else if style.italic { "i" } else { "" }
+    let tries: Vec<str> = ["${dir}${base}.ttf", "${dir}${base}${suffix}.ttf", "${dir}arial${suffix}.ttf"]
+    for i in 0..tries.len() {
+        let ok = std.sys.Fs.exists(tries[i]) catch { std.sys.IoError { .. } => false }
+        if ok { return esc_path(tries[i]) }
+    }
+    ""
+}
+
+/// What one clip needs as an input file, if anything.
+priv struct Need {
+    args: Vec<str>
+}
+
+/// Writes the video layers of one clip into the graph and lays them over `cur`.
+/// Answers the new composite.
+priv fn layer(mut g: GB, p: Project, c: Clip, cur: str, idx: u64, in_ix: Option<u64>, w0: f64, w1: f64, work: str) -> str needs { std.sys.Fs } {
+    let fps = p.fps()
+    let v = vis(c, fps, w0, w1) ?? { return cur.clone() }
+    let W = p.w.to_f64()
+    let H = p.h.to_f64()
+    let start = v.a - w0
+    let dur = v.b - v.a
+    let f_a = std.f64.round(v.a * fps)
+    let mid = std.f64.max(c.len.to_f64() / 2.0, 0.0)
+    let enable = "between(t,${n4(start)},${n4(start + dur)})"
+
+    // Adjustment layers filter everything below them.
+    if c.src is Src.Adjust {
+        let fl: Vec<str> = grade(c, mid)
+        let ex = simple_fx(c, mid, g)
+        for i in 0..ex.len() { fl.push(ex[i].clone()) }
+        if fl.len() == 0 { return cur.clone() }
+        let o = cur.clone()
+        for i in 0..fl.len() {
+            o = g.add(o, "${fl[i]}:enable='${enable}'")
+        }
+        return o
+    }
+
+    // --- the source picture
+    let s: str = ""
+    let fitted = false
+    match c.src {
+        Src.Media { id } => {
+            let mi = p.media_ix(id) ?? { return cur.clone() }
+            let m = p.media[mi].clone()
+            let ix = in_ix ?? { return cur.clone() }
+            if m.kind == MediaKind.Audio { return cur.clone() }
+            if m.kind == MediaKind.Image {
+                s = g.add("${ix}:v", "fps=${n4(fps)},trim=duration=${n4(dur)},setpts=PTS-STARTPTS+${n4(start)}/TB,format=rgba")
+            } else {
+                let s0 = c.src_time(std.f64.max(c.start.to_f64(), f_a), fps)
+                let s1 = c.src_time(std.f64.min(c.end().to_f64(), std.f64.round(v.b * fps)), fps)
+                let srcd = std.f64.max(s1 - s0, 0.01)
+                let body = if c.freeze {
+                    "fps=${n4(fps)},trim=start=${n4(c.in_s)}:duration=0.2,setpts=PTS-STARTPTS,tpad=stop=-1:stop_mode=clone,trim=duration=${n4(dur)},setpts=PTS-STARTPTS+${n4(start)}/TB,format=rgba"
+                } else {
+                    let slow = if c.speed < 1.0 || c.ramp.len() > 0 {
+                        match c.slowmo {
+                            SlowMo.Smooth => ",minterpolate=fps=${n4(fps)}:mi_mode=mci:mc_mode=aobmc:vsbmc=1"
+                            SlowMo.Blend => ",minterpolate=fps=${n4(fps)}:mi_mode=blend"
+                            SlowMo.Off => ""
+                        }
+                    } else { "" }
+                    "trim=start=${n4(s0)}:end=${n4(s0 + srcd)},setpts=(PTS-STARTPTS)*${n4(dur / srcd)}+${n4(start)}/TB${slow},fps=${n4(fps)},format=rgba"
+                }
+                s = g.add("${ix}:v", body)
+            }
+            // fit the file into the frame
+            s = g.add(s, if c.fill { "scale=${p.w}:${p.h}:force_original_aspect_ratio=increase,crop=${p.w}:${p.h}" } else { "scale=${p.w}:${p.h}:force_original_aspect_ratio=decrease" })
+            fitted = true
+        }
+        Src.Solid { c: col } => {
+            s = g.src("color=c=${hx(col)}:s=${p.w}x${p.h}:r=${n4(fps)}:d=${n4(dur)},setpts=PTS-STARTPTS+${n4(start)}/TB,format=rgba")
+            fitted = true
+        }
+        Src.Gradient { a, b } => {
+            s = g.src("gradients=s=${p.w}x${p.h}:c0=${hx(a)}:c1=${hx(b)}:x0=0:y0=0:x1=${p.w}:y1=${p.h}:r=${n4(fps)}:d=${n4(dur)},setpts=PTS-STARTPTS+${n4(start)}/TB,format=rgba")
+            fitted = true
+        }
+        Src.Text { style } => {
+            let ff = font_file(style)
+            let size = std.f64.max(style.size, 4.0)
+            let txt = if style.caption || true { style.text.clone() } else { "" }
+            let parts: Vec<str> = []
+            if ff != "" { parts.push("fontfile='${ff}'") }
+            let tf = "${work}_t${c.id}.txt"
+            std.sys.Fs.write_atomic(tf, txt) catch { std.sys.IoError { .. } => g.note("a title text file could not be written") }
+            parts.push("textfile='${esc_path(tf)}':expansion=none")
+            parts.push("fontsize=${n4(size)}")
+            parts.push("fontcolor=${hxa(style.color)}")
+            parts.push(match style.align {
+                Align.Left => "x=${n4(W * 0.06)}"
+                Align.Right => "x=w-text_w-${n4(W * 0.06)}"
+                _ => "x=(w-text_w)/2"
+            })
+            parts.push("y=(h-text_h)/2")
+            parts.push("line_spacing=${n4((style.line_height - 1.0) * size)}")
+            if style.stroke > 0.0 { parts.push("borderw=${n4(style.stroke)}:bordercolor=${hxa(style.stroke_color)}") }
+            if style.shadow > 0.0 { parts.push("shadowx=${n4(style.shadow_dist)}:shadowy=${n4(style.shadow_dist)}:shadowcolor=${hxa(style.shadow_color)}") }
+            if style.bg is .Some(bgc) { parts.push("box=1:boxcolor=${hxa(bgc)}:boxborderw=${n4(style.bg_pad)}") }
+            if style.gradient is .Some(_x) { g.note("text gradients are drawn in the main text colour") }
+            if style.spacing != 0.0 { g.note("letter spacing is not applied in exports") }
+            s = g.src("color=c=black@0.0:s=${p.w}x${p.h}:r=${n4(fps)}:d=${n4(dur)},format=rgba,drawtext=${std.text.join(parts, ":")},setpts=PTS-STARTPTS+${n4(start)}/TB")
+            fitted = true
+        }
+        Src.Adjust => { return cur.clone() }
+    }
+    let _f = fitted
+
+    // --- flips and crop
+    if c.flip_h { s = g.add(s, "hflip") }
+    if c.flip_v { s = g.add(s, "vflip") }
+    let pm = c.props.eval(mid)
+    if pm[P_CROP_L] + pm[P_CROP_R] + pm[P_CROP_T] + pm[P_CROP_B] > 0.0 {
+        s = g.add(s, "crop=iw*(1-${n4((pm[P_CROP_L] + pm[P_CROP_R]) / 100.0)}):ih*(1-${n4((pm[P_CROP_T] + pm[P_CROP_B]) / 100.0)}):iw*${n4(pm[P_CROP_L] / 100.0)}:ih*${n4(pm[P_CROP_T] / 100.0)}")
+    }
+
+    // --- key out a colour, LUT, grade and effects
+    if c.key_color is .Some(kc) {
+        s = g.add(s, "colorkey=${hx(kc)}:${n4(std.f64.clamp(pm[P_KEY_SIM] / 100.0, 0.01, 1.0))}:${n4(pm[P_KEY_SMOOTH] / 100.0)}")
+        if pm[P_KEY_SPILL] > 0.0 { s = g.add(s, "despill=type=green:mix=${n4(pm[P_KEY_SPILL] / 100.0)}") }
+    }
+    if c.lut is .Some(lp) {
+        s = g.add(s, "lut3d=file='${esc_path(lp)}'")
+    }
+    let gr = grade(c, mid)
+    for i in 0..gr.len() { s = g.add(s, gr[i].clone()) }
+    let fx = simple_fx(c, mid, g)
+    for i in 0..fx.len() { s = g.add(s, fx[i].clone()) }
+    s = split_fx(mut g, c, mid, s)
+
+    // --- mask
+    if c.mask != MaskShape.Off {
+        let m = mask_source(mut g, c, W, H, fps, dur + 0.1, mid)
+        let o = g.lbl()
+        g.s = "${g.s}[${s}][${m}]alphamerge[${o}];\n"
+        s = o
+    }
+
+    // --- fades, animation in/out and transitions
+    let fi = c.fade_in.to_f64() / fps
+    let fo = c.fade_out.to_f64() / fps
+    if c.anim_in == Anim.Fade || c.anim_in == Anim.Blur || c.anim_in == Anim.Wipe || c.anim_in == Anim.Flicker || c.anim_in == Anim.Typewriter {
+        fi = std.f64.max(fi, c.anim_in_len.to_f64() / fps)
+    }
+    if c.anim_out == Anim.Fade || c.anim_out == Anim.Blur || c.anim_out == Anim.Wipe || c.anim_out == Anim.Flicker || c.anim_out == Anim.Typewriter {
+        fo = std.f64.max(fo, c.anim_out_len.to_f64() / fps)
+    }
+    let tin: Option<Transition> = c.trans.clone()
+    let slide_t: f64 = 0.0
+    let slide_dx: f64 = 0.0
+    let slide_dy: f64 = 0.0
+    let zoom_t: f64 = 0.0
+    if tin is .Some(tr) {
+        let tl = tr.len.to_f64() / fps
+        match tr.kind {
+            TransKind.SlideLeft | TransKind.PushLeft | TransKind.WhipPan => { slide_t = tl
+ slide_dx = 1.0 }
+            TransKind.SlideRight | TransKind.PushRight => { slide_t = tl
+ slide_dx = -1.0 }
+            TransKind.SlideUp | TransKind.PushUp => { slide_t = tl
+ slide_dy = 1.0 }
+            TransKind.SlideDown => { slide_t = tl
+ slide_dy = -1.0 }
+            TransKind.ZoomIn | TransKind.ZoomOut | TransKind.Spin | TransKind.CircleOpen | TransKind.CircleClose => { zoom_t = tl }
+            _ => { fi = std.f64.max(fi, tl) }
+        }
+        g.note("transitions are exported as fades, slides and zooms close to their look")
+    }
+    if fi > 0.0 { s = g.add(s, "fade=t=in:st=${n4(start)}:d=${n4(std.f64.min(fi, dur))}:alpha=1") }
+    if fo > 0.0 { s = g.add(s, "fade=t=out:st=${n4(start + dur - std.f64.min(fo, dur))}:d=${n4(std.f64.min(fo, dur))}:alpha=1") }
+
+    // --- scale, rotate, motion
+    let sc = pexpr(c, P_SCALE, fps, w0)
+    let pulse = if pm[P_PULSE] > 0.0 { "*(1+${n4(pm[P_PULSE] / 400.0)}*sin(t*7))" } else { "" }
+    let ain = std.f64.max(c.anim_in_len.to_f64() / fps, 0.05)
+    let aout = std.f64.max(c.anim_out_len.to_f64() / fps, 0.05)
+    let k_in = "max(0,1-(t-${n4(start)})/${n4(ain)})"
+    let k_out = "max(0,1-(${n4(start + dur)}-t)/${n4(aout)})"
+    let amul: str = ""
+    if c.anim_in == Anim.Grow || c.anim_in == Anim.Pop { amul = "${amul}*(1-${k_in})" }
+    if c.anim_in == Anim.Shrink { amul = "${amul}*(1+${k_in})" }
+    if c.anim_out == Anim.Shrink { amul = "${amul}*(1-${k_out})" }
+    if c.anim_out == Anim.Grow { amul = "${amul}*(1+${k_out})" }
+    let lp = match c.anim_loop {
+        LoopAnim.Pulse => "*(1+0.06*sin(t*6))"
+        _ => ""
+    }
+    if zoom_t > 0.0 { amul = "${amul}*(1-max(0,1-(t-${n4(start)})/${n4(zoom_t)}))" }
+    let scale_expr = "(${sc})/100${pulse}${amul}${lp}"
+    if scale_expr != "(100)/100" || c.props.keyed(P_SCALE) || amul != "" || pulse != "" || lp != "" {
+        s = g.add(s, "scale=w='max(2,trunc(iw*${scale_expr}/2)*2)':h='max(2,trunc(ih*${scale_expr}/2)*2)':eval=frame")
+    }
+    let rot = pexpr(c, P_ROT, fps, w0)
+    let rot_extra: str = ""
+    if c.anim_in == Anim.Spin { rot_extra = "${rot_extra}+360*${k_in}" }
+    if c.anim_out == Anim.Spin { rot_extra = "${rot_extra}-360*${k_out}" }
+    match c.anim_loop {
+        LoopAnim.Swing => { rot_extra = "${rot_extra}+8*sin(t*3)" }
+        LoopAnim.Spin => { rot_extra = "${rot_extra}+t*90" }
+        _ => ()
+    }
+    if rot != "0" || rot_extra != "" {
+        s = g.add(s, "rotate=a='((${rot})${rot_extra})*PI/180':c=none:ow='hypot(iw,ih)':oh='hypot(iw,ih)'")
+    }
+
+    // --- opacity
+    let op = pm[P_OPACITY]
+    if c.props.keyed(P_OPACITY) {
+        g.note("animated opacity is averaged over the clip in exports; use fades for smooth changes")
+        let sum = 0.0
+        let cnt: u64 = 8
+        for i in 0..cnt { sum += c.props.at(P_OPACITY, c.len.to_f64() * (i.to_f64() + 0.5) / cnt.to_f64()) }
+        op = sum / cnt.to_f64()
+    }
+    if op < 99.9 { s = g.add(s, "colorchannelmixer=aa=${n4(std.f64.clamp(op / 100.0, 0.0, 1.0))}") }
+
+    // --- position on the frame
+    let px = pexpr(c, P_POS_X, fps, w0)
+    let py = pexpr(c, P_POS_Y, fps, w0)
+    let dx: str = "+${n4(W)}*(${n4(slide_dx)})*max(0,1-(t-${n4(start)})/${n4(std.f64.max(slide_t, 0.01))})"
+    let dy: str = "+${n4(H)}*(${n4(slide_dy)})*max(0,1-(t-${n4(start)})/${n4(std.f64.max(slide_t, 0.01))})"
+    if slide_t <= 0.0 {
+ dx = ""
+ dy = ""
+ }
+    if c.anim_in == Anim.SlideLeft { dx = "${dx}+${n4(W * 0.4)}*${k_in}" }
+    if c.anim_in == Anim.SlideRight { dx = "${dx}-${n4(W * 0.4)}*${k_in}" }
+    if c.anim_in == Anim.SlideUp { dy = "${dy}+${n4(H * 0.4)}*${k_in}" }
+    if c.anim_in == Anim.SlideDown { dy = "${dy}-${n4(H * 0.4)}*${k_in}" }
+    if c.anim_in == Anim.Drop { dy = "${dy}-${n4(H * 0.5)}*${k_in}" }
+    if c.anim_out == Anim.SlideLeft { dx = "${dx}-${n4(W * 0.4)}*${k_out}" }
+    if c.anim_out == Anim.SlideRight { dx = "${dx}+${n4(W * 0.4)}*${k_out}" }
+    if c.anim_out == Anim.SlideUp { dy = "${dy}-${n4(H * 0.4)}*${k_out}" }
+    if c.anim_out == Anim.SlideDown { dy = "${dy}+${n4(H * 0.4)}*${k_out}" }
+    if c.anim_out == Anim.Drop { dy = "${dy}+${n4(H * 0.5)}*${k_out}" }
+    match c.anim_loop {
+        LoopAnim.Float => { dy = "${dy}+${n4(H * 0.02)}*sin(t*2.5)" }
+        LoopAnim.Shake => {
+ dx = "${dx}+${n4(W * 0.008)}*sin(t*53)"
+ dy = "${dy}+${n4(H * 0.008)}*sin(t*61)"
+ }
+        _ => ()
+    }
+    if pm[P_SHAKE] > 0.0 {
+        dx = "${dx}+${n4(W * pm[P_SHAKE] / 3000.0)}*sin(t*47)"
+        dy = "${dy}+${n4(H * pm[P_SHAKE] / 3000.0)}*sin(t*59+1)"
+    }
+    let en = enable
+    if pm[P_STROBE] > 0.0 { en = "${en}*lt(mod(t*${n4(4.0 + pm[P_STROBE] / 10.0)},1),0.5)" }
+    if c.anim_loop == LoopAnim.Blink { en = "${en}*lt(mod(t*3,1),0.6)" }
+    if c.anim_in == Anim.Flicker { en = "${en}*(gt(t,${n4(start + ain)})+lt(mod(t*20,1),0.6))" }
+
+    let ox = "(W-w)/2+(${px})/100*W${dx}"
+    let oy = "(H-h)/2+(${py})/100*H${dy}"
+    let o = g.lbl()
+    if c.blend == Blend.Normal {
+        g.s = "${g.s}[${cur}][${s}]overlay=x='${ox}':y='${oy}':eof_action=pass:format=auto:enable='${en}'[${o}];\n"
+    } else {
+        let neutral = match c.blend {
+            Blend.Multiply | Blend.ColorBurn | Blend.Darken => "white"
+            Blend.Overlay | Blend.SoftLight | Blend.HardLight => "0x808080"
+            _ => "black"
+        }
+        let mode = match c.blend {
+            Blend.Screen => "screen"
+            Blend.Multiply => "multiply"
+            Blend.Overlay => "overlay"
+            Blend.Add => "addition"
+            Blend.Lighten => "lighten"
+            Blend.Darken => "darken"
+            Blend.SoftLight => "softlight"
+            Blend.HardLight => "hardlight"
+            Blend.Difference => "difference"
+            Blend.ColorDodge => "dodge"
+            Blend.ColorBurn => "burn"
+            Blend.Normal => "normal"
+        }
+        g.note("blend modes use the position at the clip middle")
+        let padded = g.add(s, "pad=${p.w}:${p.h}:x=(ow-iw)/2+${n4(pm[P_POS_X])}/100*ow:y=(oh-ih)/2+${n4(pm[P_POS_Y])}/100*oh:color=${neutral}")
+        g.s = "${g.s}[${cur}][${padded}]blend=all_mode=${mode}:enable='${en}'[${o}];\n"
+    }
+    let _idx = idx
+    o
+}
+
+// ---------------------------------------------------------------- sound
+
+priv fn atempo_chain(r: f64) -> str {
+    let rate = std.f64.clamp(r, 0.05, 100.0)
+    let parts: Vec<str> = []
+    while rate > 2.0 {
+        parts.push("atempo=2.0")
+        rate /= 2.0
+    }
+    while rate < 0.5 {
+        parts.push("atempo=0.5")
+        rate *= 2.0
+    }
+    parts.push("atempo=${n4(rate)}")
+    std.text.join(parts, ",")
+}
+
+priv fn voice_fx(v: Voice) -> str {
+    match v {
+        Voice.Off => ""
+        Voice.Chipmunk => "asetrate=44100*1.45,aresample=44100,atempo=0.69"
+        Voice.Deep => "asetrate=44100*0.75,aresample=44100,atempo=1.333"
+        Voice.Robot => "afftfilt=real='hypot(re,im)*sin(0)':imag='hypot(re,im)*cos(0)':win_size=512:overlap=0.75"
+        Voice.Phone => "highpass=f=400,lowpass=f=3200,acompressor"
+        Voice.Echo => "aecho=0.8:0.85:320:0.35"
+        Voice.Hall => "aecho=0.8:0.9:60|120|240:0.5|0.35|0.2"
+        Voice.Radio => "highpass=f=250,lowpass=f=5200,acrusher=bits=12:mix=0.3,acompressor"
+        Voice.Vibrato => "vibrato=f=6:d=0.5"
+    }
+}
+
+/// Writes the sound of one clip; answers its stream name.
+priv fn sound(mut g: GB, p: Project, t: Track, c: Clip, in_ix: u64, w0: f64, w1: f64) -> Option<str> {
+    let fps = p.fps()
+    let v = vis(c, fps, w0, w1) ?? { return .None }
+    if c.muted || c.disabled || t.muted { return .None }
+    let dur = v.b - v.a
+    let start = v.a - w0
+    let f_a = std.f64.round(v.a * fps)
+    let s0 = c.src_time(std.f64.max(c.start.to_f64(), f_a), fps)
+    let s1 = c.src_time(std.f64.min(c.end().to_f64(), std.f64.round(v.b * fps)), fps)
+    let srcd = std.f64.max(s1 - s0, 0.01)
+    let rate = srcd / std.f64.max(dur, 0.001)
+    let pm = c.props.eval(c.len.to_f64() / 2.0)
+    let chain: Vec<str> = []
+    chain.push("aresample=48000")
+    chain.push("atrim=start=${n4(s0)}:end=${n4(s0 + srcd)}")
+    chain.push("asetpts=PTS-STARTPTS")
+    if std.f64.abs(rate - 1.0) > 0.001 { chain.push(atempo_chain(rate)) }
+    if c.afx.denoise > 0.0 { chain.push("afftdn=nr=${n4(std.f64.clamp(c.afx.denoise / 100.0 * 30.0, 1.0, 40.0))}") }
+    if c.afx.enhance { chain.push("highpass=f=80,acompressor=threshold=-21dB:ratio=3,equalizer=f=3000:t=q:w=1:g=2") }
+    if c.afx.bass != 0.0 { chain.push("bass=g=${n4(c.afx.bass)}") }
+    if c.afx.treble != 0.0 { chain.push("treble=g=${n4(c.afx.treble)}") }
+    let vf = voice_fx(c.afx.voice)
+    if vf != "" { chain.push(vf) }
+    if c.afx.level { chain.push("dynaudnorm=f=150:g=15") }
+    chain.push("volume=${n4(pm[P_VOLUME] / 100.0 * t.volume)}")
+    if pm[P_PAN] != 0.0 {
+        let l = std.f64.clamp(1.0 - pm[P_PAN] / 100.0, 0.0, 1.0)
+        let r = std.f64.clamp(1.0 + pm[P_PAN] / 100.0, 0.0, 1.0)
+        chain.push("pan=stereo|c0=${n4(l)}*c0|c1=${n4(r)}*c1")
+    }
+    let fi = c.fade_in.to_f64() / fps
+    let fo = c.fade_out.to_f64() / fps
+    if fi > 0.0 { chain.push("afade=t=in:st=0:d=${n4(std.f64.min(fi, dur))}") }
+    if fo > 0.0 { chain.push("afade=t=out:st=${n4(dur - std.f64.min(fo, dur))}:d=${n4(std.f64.min(fo, dur))}") }
+    let ms = std.f64.round(start * 1000.0).to_i64()
+    chain.push("adelay=${ms}|${ms}")
+    .Some(g.add("${in_ix}:a", std.text.join(chain, ",")))
+}
+
+// ---------------------------------------------------------------- the whole graph
+
+/// A graph ready to give to ffmpeg.
+pub struct Graph {
+    pub inputs: Vec<str>
+    pub script: str
+    pub dur: f64
+    pub has_audio: bool
+    pub notes: Vec<str>
+}
+
+/// Builds the graph for timeline seconds `w0`..`w1`.
+pub fn build_graph(p: Project, w0: f64, w1: f64, mode: u8, out_w: u32, work: str) -> Graph needs { std.sys.Fs } {
+    let fps = p.fps()
+    let g = gb_new()
+    let inputs: Vec<str> = []
+    let n_in: u64 = 0
+    let dur = w1 - w0
+    let base = g.src("color=c=${hx(p.bg)}:s=${p.w}x${p.h}:r=${n4(fps)}:d=${n4(dur)},format=rgba")
+    let cur = base
+    let sounds: Vec<str> = []
+    for ti in 0..p.tracks.len() {
+        let t = p.tracks[ti].clone()
+        for ci in 0..t.clips.len() {
+            let c = t.clips[ci].clone()
+            if c.disabled { continue }
+            if vis(c, fps, w0, w1) is .None { continue }
+            let ix: Option<u64> = .None
+            let wants_audio = false
+            match c.src {
+                Src.Media { id } => {
+                    if p.media_ix(id) is .Some(mi) {
+                        let m = p.media[mi].clone()
+                        let v = vis(c, fps, w0, w1) ?? { continue }
+                        let vd = v.b - v.a
+                        if m.kind == MediaKind.Image {
+                            inputs.push("-loop")
+                            inputs.push("1")
+                            inputs.push("-framerate")
+                            inputs.push(n4(fps))
+                            inputs.push("-t")
+                            inputs.push(n4(vd + 1.0))
+                        }
+                        inputs.push("-i")
+                        inputs.push(m.edit_path())
+                        ix = .Some(n_in)
+                        n_in += 1
+                        wants_audio = m.has_audio && m.kind != MediaKind.Image
+                        if m.kind == MediaKind.Audio { wants_audio = true }
+                    }
+                }
+                _ => ()
+            }
+            if !(t.hidden) {
+                cur = layer(mut g, p, c, cur, ci, ix, w0, w1, work)
+            }
+            if wants_audio && mode != 3 {
+                if ix is .Some(i) {
+                    if sound(mut g, p, t, c, i, w0, w1) is .Some(a) { sounds.push(a) }
+                }
+            }
+        }
+    }
+    let script = g.s.clone()
+    let has_audio = sounds.len() > 0
+    if has_audio {
+        let ins = ""
+    for i in 0..sounds.len() { ins = "${ins}[${sounds[i]}]" }
+        script = "${script}${ins}amix=inputs=${sounds.len()}:normalize=0:duration=longest,apad,atrim=duration=${n4(dur)},asetpts=PTS-STARTPTS[aout];\n"
+    }
+    let sz = if out_w > 0 && out_w != p.w { "scale=${out_w}:-2:flags=lanczos," } else { "" }
+    script = match mode {
+        1 => "${script}[${cur}]nullsink"
+        2 => "${script}[${cur}]${sz}fps=12,split[gx][gy];[gx]palettegen[gp];[gy][gp]paletteuse[vout]"
+        3 => "${script}[${cur}]${sz}format=rgb24[vout]"
+        _ => "${script}[${cur}]${sz}format=yuv420p[vout]"
+    }
+    Graph { inputs, script, dur, has_audio, notes: g.notes.clone() }
+}

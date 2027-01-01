@@ -1,0 +1,614 @@
+/// The Snip window: library, preview, inspector, transport and a multi-track timeline, drawn by
+/// `pkg/ui` on the GPU. It holds only the project (no frame buffers), so memory stays small.
+namespace snip
+
+/// Everything the window reacts to.
+pub enum Msg {
+    Undo
+    Redo
+    Select { id: u64 }
+    Split
+    Delete
+    AddTitle
+    AddColour
+    AddGradient
+    AddAdjust
+    Step { frames: i64 }
+    Seek { frame: i64 }
+    Play
+    Tick
+    Tab { i: u64 }
+    Adjust { p: u64, dir: i64 }
+    Reset { p: u64 }
+    Zoom { dir: i64 }
+    ToggleMute { t: u64 }
+    ToggleHide { t: u64 }
+    ToggleLock { t: u64 }
+    Import
+    Export
+    CancelExport
+    Poll
+    ImportPath { c: ui.FieldChange }
+    ExportPath { c: ui.FieldChange }
+    Live
+    Boot
+    Nudge { secs: f64 }
+    TrimL { secs: f64 }
+    TrimR { secs: f64 }
+    Quit
+}
+
+/// The window's state.
+pub struct App {
+    pub e: Engine
+    pub head: i64
+    pub sel: Option<u64>
+    pub tab: u64
+    pub playing: bool
+    pub pps: f32
+    pub note: str
+    pub import_f: ui.TextField
+    pub export_f: ui.TextField
+    pub busy: bool
+    pub audio: u64
+    pub live_on: bool
+    pub progress: f32
+}
+
+/// A new, empty window state.
+priv fn default_export() -> str needs { std.sys.Env } {
+    let home = (std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? ".").replace("\\", "/")
+    "${home}/Videos/snip-export.mp4"
+}
+
+pub fn app_new() -> App needs { std.sys.Env } {
+    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, progress: 0.0 }
+}
+
+// ---------------------------------------------------------------- palette
+
+priv fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn BG() -> ui.Color { c(0x0d0e11) }
+priv fn PANEL() -> ui.Color { c(0x15171c) }
+priv fn PANEL2() -> ui.Color { c(0x1c1f26) }
+priv fn LINE() -> ui.Color { c(0x2a2e38) }
+priv fn TEXT() -> ui.Color { c(0xe7e9ee) }
+priv fn MUTED() -> ui.Color { c(0x8b91a1) }
+priv fn ACCENT() -> ui.Color { c(0xc8f23a) }
+
+priv fn clip_colour(p: Project, k: Clip) -> ui.Color {
+    match k.src {
+        Src.Media { id } => match p.media_ix(id) {
+            .Some(mi) => match p.media[mi].kind {
+                MediaKind.Video => c(0x2f5fa8)
+                MediaKind.Image => c(0x2a8a78)
+                MediaKind.Audio => c(0x3a8f4f)
+            }
+            .None => c(0x6b2f2f)
+        }
+        Src.Text { .. } => c(0x7d58c4)
+        Src.Solid { .. } => c(0xa8612f)
+        Src.Gradient { .. } => c(0xb0467a)
+        Src.Adjust => c(0x6b7283)
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+priv fn tc(mut a: App, name: str, args: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    call_tool(mut a.e, name, args)
+}
+
+priv fn secs_text(p: Project, f: i64) -> str {
+    let s = p.secs(f)
+    let whole = std.f64.floor(s).to_i64()
+    let m = whole / 60
+    let r = whole % 60
+    let fr = f - std.f64.round(std.f64.floor(s) * p.fps()).to_i64()
+    let rs = if r < 10 { "0$r" } else { "$r" }
+    let fs = if fr < 10 { "0$fr" } else { "$fr" }
+    "$m:$rs:$fs"
+}
+
+priv fn fmt_val(x: f64) -> str { jn(x) }
+
+// ---------------------------------------------------------------- draw
+
+/// Draws the whole window.
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(BG()), color: .Some(TEXT()) })
+    v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Play)
+    v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Step { frames: -1 })
+    v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Step { frames: 1 })
+    v.key(ui.KeyIn.Delete, ui.Mods {}, Msg.Delete)
+    v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods {}, Msg.Split)
+    v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods { ctrl: true }, Msg.Undo)
+    v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods { ctrl: true }, Msg.Redo)
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
+        top_bar(a, mut v)
+        v.row("mid", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            library(a, mut v)
+            preview(a, mut v)
+            inspector(a, mut v)
+        }
+        transport(a, mut v)
+        timeline(a, mut v)
+    }
+    if !a.live_on {
+        v.on_input({ move ev => if ev.kind is .Move { ui.Reply.Send(Msg.Boot) } else { ui.Reply.Pass } })
+    }
+}
+
+priv fn pbtn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, accent: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if accent { ACCENT() } else { PANEL2() }), hover_bg: .Some(if accent { c(0xd8ff55) } else { c(0x262a33) }),
+        radius: 6.0, color: .Some(if accent { c(0x0a0a0c) } else { TEXT() }), pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true },
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn top_bar(a: App, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0, specified: true }, border_w: 0.0 })
+    let brand = v.style(ui.Style { color: .Some(ACCENT()), font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(MUTED()) })
+    v.row("top", ui.Box { gap: 12.0, align: .Center, style: bar }) { mut v =>
+        let mark = v.style(ui.Style { bg: .Some(ACCENT()), radius: 8.0, color: .Some(c(0x0a0a0c)), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+        v.col("logo", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: mark }) { mut v =>
+            v.text("logo_g", "▶", ui.StyleId.none())
+        }
+        v.text("brand", "SNIP", brand)
+        v.text("name", a.e.p.name, muted)
+        v.space()
+        v.text("info", "${a.e.p.w}×${a.e.p.h}  ${jn(a.e.p.fps())} fps", muted)
+        pbtn(mut v, "undo", "Undo", Msg.Undo, false)
+        pbtn(mut v, "export", if a.busy { "Exporting…" } else { "Export" }, Msg.Export, true)
+        pbtn(mut v, "redo", "Redo", Msg.Redo, false)
+    }
+}
+
+priv fn panel_title(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    v.text(key, label, st)
+}
+
+priv fn library(a: App, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets.all(14.0) })
+    v.col("lib", ui.Box { w: .Fixed { pt: 250.0 }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        panel_title(mut v, "lt", "ADD TO TIMELINE")
+        pbtn(mut v, "add_title", "Title", Msg.AddTitle, false)
+        pbtn(mut v, "add_colour", "Colour", Msg.AddColour, false)
+        pbtn(mut v, "add_grad", "Gradient", Msg.AddGradient, false)
+        pbtn(mut v, "add_adj", "Adjustment layer", Msg.AddAdjust, false)
+        v.spacer("sp", .Fixed { pt: 8.0 }, .Fixed { pt: 8.0 })
+        panel_title(mut v, "mt", "MEDIA")
+        ui.kit.field(mut v, "imp", "Path of a video, picture, sound or .srt file", a.import_f, .Dark, { move c => Msg.ImportPath { c } })
+        pbtn(mut v, "imp_go", "Import file", Msg.Import, false)
+        let muted = v.style(ui.Style { color: .Some(MUTED()) })
+        if a.e.p.media.len() == 0 {
+            v.text("nomedia", "No files yet. Connect an AI app over MCP to import media.", muted)
+        }
+        for i in 0..a.e.p.media.len() {
+            v.text("m${i}", a.e.p.media[i].name, ui.StyleId.none())
+        }
+        v.spacer("sp2", .Fixed { pt: 8.0 }, .Fixed { pt: 8.0 })
+        panel_title(mut v, "et", "EXPORT")
+        ui.kit.field(mut v, "exp", "File to write (mp4, mov, webm, gif, mp3, wav)", a.export_f, .Dark, { move c => Msg.ExportPath { c } })
+        if a.busy {
+            ui.kit.progress_bar(mut v, "expbar", a.progress, 0.0, .Dark)
+            pbtn(mut v, "expcancel", "Cancel export", Msg.CancelExport, false)
+        }
+        if a.note.len() > 0 { v.text("note", a.note, muted) }
+    }
+}
+
+priv fn preview(a: App, mut v: ui.View<Msg>) {
+    let p = a.e.p
+    let pw: f32 = 640.0
+    let ph: f32 = pw * p.h.to_f32() / p.w.to_f32()
+    let k: f32 = pw / p.w.to_f32()
+    let frame = v.style(ui.Style { bg: .Some(c(0x000000)), radius: 4.0, clip_children: true, border_w: 1.0, border: .Some(LINE()) })
+    let area = v.style(ui.Style { bg: .Some(BG()), pad: ui.Insets.all(20.0) })
+    let items = scene_build(p, a.head.to_f64())
+    v.col("pv", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: area }) { mut v =>
+        v.stack("frame", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: frame }) { mut v =>
+            for i in 0..items.len() {
+                match items[i] {
+                    Item.One { layer } => draw_layer(mut v, "l$i", layer, k, pw, ph)
+                    Item.Trans { a: la, b: lb, p: prog, .. } => {
+                        if la is .Some(l) { draw_layer_alpha(mut v, "a$i", l, k, pw, ph, 1.0 - prog) }
+                        if lb is .Some(l) { draw_layer_alpha(mut v, "b$i", l, k, pw, ph, prog) }
+                    }
+                }
+            }
+        }
+        let muted = v.style(ui.Style { color: .Some(MUTED()) })
+        v.text("tc", secs_text(p, a.head), v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }))
+        if items.len() == 0 { v.text("empty", "Nothing at this time", muted) }
+    }
+}
+
+priv fn draw_layer(mut v: ui.View<Msg>, key: str, l: Layer, k: f32, pw: f32, ph: f32) {
+    draw_layer_alpha(mut v, key, l, k, pw, ph, 1.0)
+}
+
+priv fn draw_layer_alpha(mut v: ui.View<Msg>, key: str, l: Layer, k: f32, pw: f32, ph: f32, mix: f64) {
+    let sz = l.px_size(pw.to_f64(), ph.to_f64())
+    let w = sz.0.to_f32()
+    let h = sz.1.to_f32()
+    let x = (pw - w) / 2.0 + (l.p[P_POS_X] / 100.0 * pw.to_f64()).to_f32()
+    let y = (ph - h) / 2.0 + (l.p[P_POS_Y] / 100.0 * ph.to_f64()).to_f32()
+    let op = (l.p[P_OPACITY] / 100.0 * mix).to_f32()
+    let left = if x > 0.0 { x } else { 0.0 }
+    let top = if y > 0.0 { y } else { 0.0 }
+    let holder = v.style(ui.Style { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0, specified: true } })
+    v.col("${key}h", ui.Box { w: .Fill, h: .Fill, style: holder }) { mut v =>
+        match l.content {
+            Content.Solid { c: col } => {
+                let st = v.style(ui.Style { bg: .Some(ui.Color.srgb((col[0] * 255.0).to_u8(), (col[1] * 255.0).to_u8(), (col[2] * 255.0).to_u8(), op)) })
+                v.rect(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st })
+            }
+            Content.Gradient { a: ca, b: cb } => {
+                let mid_r = ((ca[0] + cb[0]) * 127.0).to_u8()
+                let mid_g = ((ca[1] + cb[1]) * 127.0).to_u8()
+                let mid_b = ((ca[2] + cb[2]) * 127.0).to_u8()
+                let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(mid_r, mid_g, mid_b, op)) })
+                v.rect(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st })
+            }
+            Content.Text { style, .. } => {
+                let col = ui.Color.srgb(style.color.r, style.color.g, style.color.b, op)
+                let size = (style.size * k.to_f64() * l.p[P_SCALE] / 100.0).to_f32()
+                let st = v.style(ui.Style { color: .Some(col), font: ui.Font.sized(if size < 6.0 { 6.0 } else { size }, ui.FACE_SEMIBOLD), opacity: op })
+                v.text(key, style.text, st)
+            }
+            Content.Media { .. } => {
+                let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(40, 52, 78, op)), radius: 2.0 })
+                v.rect(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st })
+            }
+            Content.Canvas => ()
+        }
+    }
+}
+
+priv fn group_tabs() -> Vec<(str, Vec<Group>)> {
+    [
+        ("Move", [Group.Transform, Group.Crop]), ("Light", [Group.Light]), ("Colour", [Group.Color, Group.Tone]),
+        ("FX", [Group.Effect, Group.Motion]), ("Key", [Group.Key, Group.Mask]), ("Sound", [Group.Audio]),
+    ]
+}
+
+priv fn inspector(a: App, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets.all(14.0) })
+    let muted = v.style(ui.Style { color: .Some(MUTED()) })
+    v.scroll("insp", ui.Box { w: .Fixed { pt: 310.0 }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        panel_title(mut v, "it", "INSPECTOR")
+        let c = match a.sel {
+            .Some(id) => a.e.p.clip(id)
+            .None => Option<Clip>.None
+        }
+        match c {
+            .None => v.text("none", "Select a clip on the timeline", muted)
+            .Some(cl) => {
+                v.text("cname", cl.name, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+                v.text("ctime", "${jn(a.e.p.secs(cl.start))}s → ${jn(a.e.p.secs(cl.end()))}s   speed ${jn(cl.speed)}×", muted)
+                let tabs = group_tabs()
+                let labels: Vec<str> = []
+                for i in 0..tabs.len() { labels.push(tabs[i].0.clone()) }
+                ui.kit.segments(mut v, "tabs", labels, a.tab, 290.0, .Dark, { i => Msg.Tab { i } })
+                let table = param_table()
+                let groups = tabs[a.tab].1.clone()
+                for i in 0..table.len() {
+                    let info = table[i].clone()
+                    let show = groups.contains(info.group)
+                    if show { param_row(mut v, cl, info) }
+                }
+            }
+        }
+    }
+}
+
+priv fn param_row(mut v: ui.View<Msg>, cl: Clip, info: ParamInfo) {
+    let val = cl.props.get(info.id)
+    let changed = val != info.def
+    let keyed = cl.props.keyed(info.id)
+    let muted = v.style(ui.Style { color: .Some(if changed { ACCENT() } else { MUTED() }) })
+    let small = v.style(ui.Style { bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2e38)), radius: 4.0, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true } })
+    let pid = info.id
+    v.row("pr${pid}", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text("pn${pid}", if keyed { "◆ ${info.name}" } else { info.name.clone() }, v.style(ui.Style { color: .Some(TEXT()) }))
+        v.space()
+        v.button_styled("pm${pid}", "−", small, Msg.Adjust { p: pid, dir: -1 })
+        v.text("pv${pid}", "${fmt_val(val)}${info.unit}", muted)
+        v.button_styled("pp${pid}", "+", small, Msg.Adjust { p: pid, dir: 1 })
+        v.button_styled("pr${pid}x", "↺", small, Msg.Reset { p: pid })
+    }
+}
+
+priv fn transport(a: App, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets { left: 16.0, top: 6.0, right: 16.0, bottom: 6.0, specified: true } })
+    v.row("tr", ui.Box { gap: 8.0, align: .Center, style: bar }) { mut v =>
+        pbtn(mut v, "back", "◀", Msg.Step { frames: -1 }, false)
+        pbtn(mut v, "play", if a.playing { "Pause" } else { "Play" }, Msg.Play, true)
+        pbtn(mut v, "fwd", "▶", Msg.Step { frames: 1 }, false)
+        v.text("tcode", secs_text(a.e.p, a.head), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
+        v.space()
+        pbtn(mut v, "split", "Split (S)", Msg.Split, false)
+        pbtn(mut v, "nl", "◀ Move", Msg.Nudge { secs: -0.5 }, false)
+        pbtn(mut v, "nr", "Move ▶", Msg.Nudge { secs: 0.5 }, false)
+        pbtn(mut v, "tl1", "Trim in −", Msg.TrimL { secs: -0.25 }, false)
+        pbtn(mut v, "tl2", "Trim in +", Msg.TrimL { secs: 0.25 }, false)
+        pbtn(mut v, "tr1", "Trim out −", Msg.TrimR { secs: -0.25 }, false)
+        pbtn(mut v, "tr2", "Trim out +", Msg.TrimR { secs: 0.25 }, false)
+        pbtn(mut v, "del", "Delete", Msg.Delete, false)
+        pbtn(mut v, "zo", "−", Msg.Zoom { dir: -1 }, false)
+        pbtn(mut v, "zi", "+", Msg.Zoom { dir: 1 }, false)
+    }
+}
+
+priv fn timeline(a: App, mut v: ui.View<Msg>) {
+    let p = a.e.p
+    let fps = p.fps()
+    let pps = a.pps
+    let total_s = std.num.max(std.f64.ceil(p.secs(p.len())).to_i64() + 6, 20)
+    let area = v.style(ui.Style { bg: .Some(BG()), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0, specified: true } })
+    v.scroll("tl", ui.Box { h: .Fixed { pt: 250.0 }, gap: 2.0, style: area }) { mut v =>
+        // Ruler: one button per second, click to seek.
+        let rs = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(10.0, ui.FACE_REGULAR), hover_bg: .Some(PANEL2()) })
+        v.row("ruler", ui.Box { gap: 0.0 }) { mut v =>
+            v.spacer("rl", .Fixed { pt: 96.0 }, .Fixed { pt: 20.0 })
+            for s in 0..total_s.to_u64() {
+                v.button_box("rs${s}", "${s}s", .Fixed { pt: pps }, .Fixed { pt: 20.0 }, rs, Msg.Seek { frame: std.f64.round(s.to_f64() * fps).to_i64() })
+            }
+        }
+        let head_x = 96.0 + (p.secs(a.head) * pps.to_f64()).to_f32()
+        v.stack("tstack", ui.Box { gap: 0.0 }) { mut v =>
+            v.col("tracks", ui.Box { gap: 2.0 }) { mut v =>
+                // Top video track first, as in other editors.
+                let n = p.tracks.len()
+                for r in 0..n {
+                    let t = n - 1 - r
+                    track_row(a, mut v, t, pps, fps)
+                }
+            }
+            let hp = v.style(ui.Style { pad: ui.Insets { left: head_x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } })
+            v.row("ph", ui.Box { h: .Fill, style: hp }) { mut v =>
+                v.rect("phl", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(ACCENT()) }) })
+            }
+        }
+    }
+}
+
+priv fn track_row(a: App, mut v: ui.View<Msg>, t: u64, pps: f32, fps: f64) {
+    let p = a.e.p
+    let tr = p.tracks[t].clone()
+    let head = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets { left: 8.0, top: 4.0, right: 6.0, bottom: 4.0, specified: true } })
+    let mini = v.style(ui.Style { bg: .Some(PANEL2()), radius: 3.0, pad: ui.Insets { left: 5.0, top: 1.0, right: 5.0, bottom: 1.0, specified: true }, font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
+    let lane = v.style(ui.Style { bg: .Some(c(0x121419)) })
+    v.row("tr${t}", ui.Box { gap: 0.0, h: .Fixed { pt: 40.0 } }) { mut v =>
+        v.row("th${t}", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fill, gap: 4.0, align: .Center, style: head }) { mut v =>
+            v.text("tn${t}", tr.name, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(if tr.hidden || tr.muted { MUTED() } else { TEXT() }) }))
+            v.button_styled("tm${t}", if tr.kind == TrackKind.Audio { "M" } else { "H" }, mini, if tr.kind == TrackKind.Audio { Msg.ToggleMute { t } } else { Msg.ToggleHide { t } })
+            v.button_styled("tk${t}", if tr.locked { "L" } else { "·" }, mini, Msg.ToggleLock { t })
+        }
+        v.row("ln${t}", ui.Box { h: .Fill, gap: 0.0, style: lane }) { mut v =>
+            let at: i64 = 0
+            for i in 0..tr.clips.len() {
+                let cl = tr.clips[i].clone()
+                let gap = p.secs(cl.start - at) * pps.to_f64()
+                if gap > 0.5 { v.spacer("g${t}_${i}", .Fixed { pt: gap.to_f32() }, .Fixed { pt: 10.0 }) }
+                let selected = match a.sel {
+                    .Some(id) => id == cl.id
+                    .None => false
+                }
+                let w = std.num.max(p.secs(cl.len) * pps.to_f64(), 3.0).to_f32()
+                let st = v.style(ui.Style {
+                    bg: .Some(clip_colour(p, cl)), hover_bg: .Some(clip_colour(p, cl).with_alpha(0.85)), radius: 4.0,
+                    border_w: if selected { 2.0 } else { 0.0 }, border: .Some(c(0xffffff)),
+                    font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Left),
+                    opacity: if cl.disabled || tr.hidden { 0.4 } else { 1.0 },
+                })
+                v.button_box("c${cl.id}", cl.name, .Fixed { pt: w }, .Fixed { pt: 38.0 }, st, Msg.Select { id: cl.id })
+                at = cl.end()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- update
+
+priv fn add_tool(mut a: App, name: str, args: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let r = tc(mut a, name, args)
+    a.note = if r.ok { "" } else { r.text.clone() }
+    if r.ok {
+        let id = ji(std.json.Value.parse(r.text) catch { std.json.Bad { .. } => std.json.Value.Null }, "id")
+        if id is .Some(x) { a.sel = .Some(x) }
+    }
+}
+
+/// Reacts to one message.
+pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let p = a.e.p
+    let fps = p.fps()
+    let at = jn(p.secs(a.head))
+    match msg {
+        .Undo => { let _r = tc(mut a, "undo", "{}") }
+        .Redo => { let _r = tc(mut a, "redo", "{}") }
+        .Select { id } => a.sel = .Some(id)
+        .Split => {
+            let ids = match a.sel {
+                .Some(id) => ",\"ids\":[$id]"
+                .None => ""
+            }
+            let r = tc(mut a, "split_clips", "{\"time\":$at$ids}")
+            a.note = if r.ok { "" } else { r.text.clone() }
+        }
+        .Delete => {
+            if a.sel is .Some(id) {
+                let r = tc(mut a, "delete_clips", "{\"ids\":[$id]}")
+                if r.ok { a.sel = .None }
+            }
+        }
+        .AddTitle => add_tool(mut a, "add_title", "{\"text\":\"Your title\",\"start\":$at,\"duration\":3,\"style\":{\"preset\":\"Headline\"}}")
+        .AddColour => add_tool(mut a, "add_shape", "{\"kind\":\"colour\",\"color\":\"#2a6fb0\",\"start\":$at,\"duration\":3}")
+        .AddGradient => add_tool(mut a, "add_shape", "{\"kind\":\"gradient\",\"color\":\"#e0334c\",\"color2\":\"#3b2a9c\",\"start\":$at,\"duration\":3}")
+        .AddAdjust => add_tool(mut a, "add_shape", "{\"kind\":\"adjustment\",\"start\":$at,\"duration\":3}")
+        .Step { frames } => {
+            a.head = std.num.max(a.head + frames, 0)
+        }
+        .Seek { frame } => a.head = frame
+        .Boot => {
+            if !a.live_on {
+                a.live_on = true
+                cmds.send(Msg.Live)
+            }
+        }
+        .Live => {
+            live_heartbeat()
+            if live_take() is .Some(req) {
+                let r = tc(mut a, req.name, req.args)
+                live_respond(req.id, r.ok, r.text)
+                if r.ok && is_edit_tool(req.name) { a.note = "AI: ${req.name}" }
+            }
+            cmds.after(std.time.millis(250), Msg.Live)
+        }
+        .Nudge { secs } => {
+            if a.sel is .Some(id) {
+                if p.clip(id) is .Some(cl) {
+                    let r = tc(mut a, "update_clips", "{\"ids\":[$id],\"start\":${jn(std.f64.max(p.secs(cl.start) + secs, 0.0))}}")
+                    a.note = if r.ok { "" } else { r.text.clone() }
+                }
+            }
+        }
+        .TrimL { secs } => {
+            if a.sel is .Some(id) {
+                if p.clip(id) is .Some(cl) {
+                    let r = tc(mut a, "trim_clip", "{\"id\":$id,\"start\":${jn(p.secs(cl.start) + secs)}}")
+                    a.note = if r.ok { "" } else { r.text.clone() }
+                }
+            }
+        }
+        .TrimR { secs } => {
+            if a.sel is .Some(id) {
+                if p.clip(id) is .Some(cl) {
+                    let r = tc(mut a, "trim_clip", "{\"id\":$id,\"end\":${jn(p.secs(cl.end()) + secs)}}")
+                    a.note = if r.ok { "" } else { r.text.clone() }
+                }
+            }
+        }
+        .Play => {
+            a.playing = !a.playing
+            if a.audio != 0 {
+                play_stop(a.audio)
+                a.audio = 0
+            }
+            if a.playing {
+                a.audio = play_start(a.e, p.secs(a.head)) ?? 0
+                cmds.after(std.time.millis(33), Msg.Tick)
+            }
+        }
+        .Tick => {
+            if a.playing {
+                let step = std.num.max(std.f64.round(fps * 0.033).to_i64(), 1)
+                a.head += step
+                if a.head >= p.len() {
+                    a.head = 0
+                    a.playing = false
+                    if a.audio != 0 {
+                        play_stop(a.audio)
+                        a.audio = 0
+                    }
+                } else {
+                    cmds.after(std.time.millis(33), Msg.Tick)
+                }
+            }
+        }
+        .Tab { i } => a.tab = i
+        .Adjust { p: pid, dir } => {
+            if a.sel is .Some(id) {
+                if p.clip(id) is .Some(cl) {
+                    let info = param_table()[pid]
+                    let step = (info.max - info.min) / 50.0
+                    let nv = std.f64.clamp(cl.props.get(pid) + step * dir.to_f64(), info.min, info.max)
+                    let r = tc(mut a, "update_clips", "{\"ids\":[$id],\"settings\":{${jq(info.name)}:${jn(nv)}}}")
+                    a.note = if r.ok { "" } else { r.text.clone() }
+                }
+            }
+        }
+        .Reset { p: pid } => {
+            if a.sel is .Some(id) {
+                let info = param_table()[pid]
+                let _r = tc(mut a, "update_clips", "{\"ids\":[$id],\"settings\":{${jq(info.name)}:${jn(info.def)}}}")
+            }
+        }
+        .Zoom { dir } => {
+            let z = if dir > 0 { a.pps * 1.4 } else { a.pps / 1.4 }
+            a.pps = if z < 8.0 { 8.0 } else if z > 400.0 { 400.0 } else { z }
+        }
+        .ToggleMute { t } => {
+            let tid = p.tracks[t].id
+            let _r = tc(mut a, "update_track", "{\"track_id\":$tid,\"muted\":${!p.tracks[t].muted}}")
+        }
+        .ToggleHide { t } => {
+            let tid = p.tracks[t].id
+            let _r = tc(mut a, "update_track", "{\"track_id\":$tid,\"hidden\":${!p.tracks[t].hidden}}")
+        }
+        .ToggleLock { t } => {
+            let tid = p.tracks[t].id
+            let _r = tc(mut a, "update_track", "{\"track_id\":$tid,\"locked\":${!p.tracks[t].locked}}")
+        }
+        .Import => {
+            let path = a.import_f.value.clone()
+            if path.len() > 0 {
+                let r = tc(mut a, "import_media", "{\"paths\":[${jq(path.replace("\\", "/"))}]}")
+                a.note = if r.ok { "Imported." } else { r.text.clone() }
+                if r.ok { a.import_f.set("") }
+            }
+        }
+        .ImportPath { c } => { let _x = a.import_f.apply_change(c) }
+        .ExportPath { c } => { let _x = a.export_f.apply_change(c) }
+        .Export => {
+            let r = tc(mut a, "export", "{\"output\":${jq(a.export_f.value.replace("\\", "/"))}}")
+            a.note = if r.ok { "Exporting…" } else { r.text.clone() }
+            if r.ok {
+                a.busy = true
+                a.progress = 0.0
+                cmds.after(std.time.millis(700), Msg.Poll)
+            }
+        }
+        .CancelExport => {
+            let _r = tc(mut a, "cancel_export", "{}")
+            a.busy = false
+            a.note = "Export cancelled."
+        }
+        .Poll => {
+            if a.busy {
+                let r = tc(mut a, "get_status", "{}")
+                let v = std.json.Value.parse(r.text) catch { std.json.Bad { .. } => std.json.Value.Null }
+                let state = js(v, "state") ?? ""
+                a.progress = (jf(v, "progress") ?? 0.0).to_f32()
+                if state == "running" {
+                    cmds.after(std.time.millis(700), Msg.Poll)
+                } else {
+                    a.busy = false
+                    a.note = if state == "done" { "Export finished: ${a.export_f.value}" } else { "Export ${state}: ${js(v, "error") ?? ""}" }
+                }
+            }
+        }
+        .Quit => cmds.quit()
+    }
+    move cmds
+}
+
+/// Opens the window. Returns the exit code.
+pub fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let sh = ui.Window.open(1380.0, 860.0, "Snip", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    defer live_close()
+    let scene = ui.Scene.new<Msg>(1380.0, 860.0)
+    let sink = ui.Cmds.new<Msg>()
+
+    ui.dispatch_enqueue(mut scene, move sink)
+    let app = app_new()
+    sh.run_with(mut scene, mut app, 16, draw, on)
+    0u8
+}

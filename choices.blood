@@ -1,0 +1,376 @@
+/// Fixed choices for clips (blend modes, masks, transitions, animations, voices ...). Each has
+/// a label for people (`name`) and a parser for the AI tools that accepts the label or the id.
+namespace snip
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Blend { Normal, Screen, Multiply, Overlay, Add, Lighten, Darken, SoftLight, HardLight, Difference, ColorDodge, ColorBurn }
+
+/// Every Blend choice, in display order.
+pub fn blend_all() -> Vec<Blend> {
+    [Blend.Normal, Blend.Screen, Blend.Multiply, Blend.Overlay, Blend.Add, Blend.Lighten, Blend.Darken, Blend.SoftLight, Blend.HardLight, Blend.Difference, Blend.ColorDodge, Blend.ColorBurn]
+}
+
+/// Label shown to the person.
+pub fn Blend.name(v: Blend) -> str {
+    match v {
+        Blend.Normal => "Normal"
+        Blend.Screen => "Screen"
+        Blend.Multiply => "Multiply"
+        Blend.Overlay => "Overlay"
+        Blend.Add => "Add"
+        Blend.Lighten => "Lighten"
+        Blend.Darken => "Darken"
+        Blend.SoftLight => "Soft light"
+        Blend.HardLight => "Hard light"
+        Blend.Difference => "Difference"
+        Blend.ColorDodge => "Colour dodge"
+        Blend.ColorBurn => "Colour burn"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn blend_parse(s: str) -> Option<Blend> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "normal" => .Some(Blend.Normal)
+        "screen" => .Some(Blend.Screen)
+        "multiply" => .Some(Blend.Multiply)
+        "overlay" => .Some(Blend.Overlay)
+        "add" => .Some(Blend.Add)
+        "lighten" => .Some(Blend.Lighten)
+        "darken" => .Some(Blend.Darken)
+        "softlight" => .Some(Blend.SoftLight)
+        "hardlight" => .Some(Blend.HardLight)
+        "difference" => .Some(Blend.Difference)
+        "colordodge" | "colourdodge" => .Some(Blend.ColorDodge)
+        "colorburn" | "colourburn" => .Some(Blend.ColorBurn)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum MaskShape { Off, Rect, Ellipse, Linear, Band, Heart, Star }
+
+/// Every MaskShape choice, in display order.
+pub fn maskshape_all() -> Vec<MaskShape> {
+    [MaskShape.Off, MaskShape.Rect, MaskShape.Ellipse, MaskShape.Linear, MaskShape.Band, MaskShape.Heart, MaskShape.Star]
+}
+
+/// Label shown to the person.
+pub fn MaskShape.name(v: MaskShape) -> str {
+    match v {
+        MaskShape.Off => "None"
+        MaskShape.Rect => "Rectangle"
+        MaskShape.Ellipse => "Ellipse"
+        MaskShape.Linear => "Split"
+        MaskShape.Band => "Band"
+        MaskShape.Heart => "Heart"
+        MaskShape.Star => "Star"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn maskshape_parse(s: str) -> Option<MaskShape> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "off" | "none" => .Some(MaskShape.Off)
+        "rect" | "rectangle" => .Some(MaskShape.Rect)
+        "ellipse" => .Some(MaskShape.Ellipse)
+        "linear" | "split" => .Some(MaskShape.Linear)
+        "band" => .Some(MaskShape.Band)
+        "heart" => .Some(MaskShape.Heart)
+        "star" => .Some(MaskShape.Star)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum BgFill { Off, Blur, Dim }
+
+/// Every BgFill choice, in display order.
+pub fn bgfill_all() -> Vec<BgFill> {
+    [BgFill.Off, BgFill.Blur, BgFill.Dim]
+}
+
+/// Label shown to the person.
+pub fn BgFill.name(v: BgFill) -> str {
+    match v {
+        BgFill.Off => "None"
+        BgFill.Blur => "Blurred copy"
+        BgFill.Dim => "Dark blurred copy"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn bgfill_parse(s: str) -> Option<BgFill> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "off" | "none" => .Some(BgFill.Off)
+        "blur" | "blurredcopy" => .Some(BgFill.Blur)
+        "dim" | "darkblurredcopy" => .Some(BgFill.Dim)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum TransKind { Crossfade, DipBlack, DipWhite, BlurFade, Flash, WipeLeft, WipeRight, WipeUp, WipeDown, SlideLeft, SlideRight, SlideUp, SlideDown, PushLeft, PushRight, PushUp, ZoomIn, ZoomOut, Spin, WhipPan, CircleOpen, CircleClose, Clock, Blinds, Mosaic, Glitch, Ripple, Burn }
+
+/// Every TransKind choice, in display order.
+pub fn transkind_all() -> Vec<TransKind> {
+    [TransKind.Crossfade, TransKind.DipBlack, TransKind.DipWhite, TransKind.BlurFade, TransKind.Flash, TransKind.WipeLeft, TransKind.WipeRight, TransKind.WipeUp, TransKind.WipeDown, TransKind.SlideLeft, TransKind.SlideRight, TransKind.SlideUp, TransKind.SlideDown, TransKind.PushLeft, TransKind.PushRight, TransKind.PushUp, TransKind.ZoomIn, TransKind.ZoomOut, TransKind.Spin, TransKind.WhipPan, TransKind.CircleOpen, TransKind.CircleClose, TransKind.Clock, TransKind.Blinds, TransKind.Mosaic, TransKind.Glitch, TransKind.Ripple, TransKind.Burn]
+}
+
+/// Label shown to the person.
+pub fn TransKind.name(v: TransKind) -> str {
+    match v {
+        TransKind.Crossfade => "Crossfade"
+        TransKind.DipBlack => "Dip to black"
+        TransKind.DipWhite => "Dip to white"
+        TransKind.BlurFade => "Blur fade"
+        TransKind.Flash => "Light flash"
+        TransKind.WipeLeft => "Wipe left"
+        TransKind.WipeRight => "Wipe right"
+        TransKind.WipeUp => "Wipe up"
+        TransKind.WipeDown => "Wipe down"
+        TransKind.SlideLeft => "Slide left"
+        TransKind.SlideRight => "Slide right"
+        TransKind.SlideUp => "Slide up"
+        TransKind.SlideDown => "Slide down"
+        TransKind.PushLeft => "Push left"
+        TransKind.PushRight => "Push right"
+        TransKind.PushUp => "Push up"
+        TransKind.ZoomIn => "Zoom in"
+        TransKind.ZoomOut => "Zoom out"
+        TransKind.Spin => "Spin"
+        TransKind.WhipPan => "Whip pan"
+        TransKind.CircleOpen => "Circle open"
+        TransKind.CircleClose => "Circle close"
+        TransKind.Clock => "Clock wipe"
+        TransKind.Blinds => "Blinds"
+        TransKind.Mosaic => "Mosaic"
+        TransKind.Glitch => "Glitch"
+        TransKind.Ripple => "Ripple"
+        TransKind.Burn => "Film burn"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn transkind_parse(s: str) -> Option<TransKind> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "crossfade" => .Some(TransKind.Crossfade)
+        "dipblack" | "diptoblack" => .Some(TransKind.DipBlack)
+        "dipwhite" | "diptowhite" => .Some(TransKind.DipWhite)
+        "blurfade" => .Some(TransKind.BlurFade)
+        "flash" | "lightflash" => .Some(TransKind.Flash)
+        "wipeleft" => .Some(TransKind.WipeLeft)
+        "wiperight" => .Some(TransKind.WipeRight)
+        "wipeup" => .Some(TransKind.WipeUp)
+        "wipedown" => .Some(TransKind.WipeDown)
+        "slideleft" => .Some(TransKind.SlideLeft)
+        "slideright" => .Some(TransKind.SlideRight)
+        "slideup" => .Some(TransKind.SlideUp)
+        "slidedown" => .Some(TransKind.SlideDown)
+        "pushleft" => .Some(TransKind.PushLeft)
+        "pushright" => .Some(TransKind.PushRight)
+        "pushup" => .Some(TransKind.PushUp)
+        "zoomin" => .Some(TransKind.ZoomIn)
+        "zoomout" => .Some(TransKind.ZoomOut)
+        "spin" => .Some(TransKind.Spin)
+        "whippan" => .Some(TransKind.WhipPan)
+        "circleopen" => .Some(TransKind.CircleOpen)
+        "circleclose" => .Some(TransKind.CircleClose)
+        "clock" | "clockwipe" => .Some(TransKind.Clock)
+        "blinds" => .Some(TransKind.Blinds)
+        "mosaic" => .Some(TransKind.Mosaic)
+        "glitch" => .Some(TransKind.Glitch)
+        "ripple" => .Some(TransKind.Ripple)
+        "burn" | "filmburn" => .Some(TransKind.Burn)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Anim { Off, Fade, SlideLeft, SlideRight, SlideUp, SlideDown, Grow, Shrink, Pop, Spin, Drop, Blur, Wipe, Flicker, Typewriter }
+
+/// Every Anim choice, in display order.
+pub fn anim_all() -> Vec<Anim> {
+    [Anim.Off, Anim.Fade, Anim.SlideLeft, Anim.SlideRight, Anim.SlideUp, Anim.SlideDown, Anim.Grow, Anim.Shrink, Anim.Pop, Anim.Spin, Anim.Drop, Anim.Blur, Anim.Wipe, Anim.Flicker, Anim.Typewriter]
+}
+
+/// Label shown to the person.
+pub fn Anim.name(v: Anim) -> str {
+    match v {
+        Anim.Off => "None"
+        Anim.Fade => "Fade"
+        Anim.SlideLeft => "Slide left"
+        Anim.SlideRight => "Slide right"
+        Anim.SlideUp => "Slide up"
+        Anim.SlideDown => "Slide down"
+        Anim.Grow => "Grow"
+        Anim.Shrink => "Shrink"
+        Anim.Pop => "Pop"
+        Anim.Spin => "Spin"
+        Anim.Drop => "Drop"
+        Anim.Blur => "Blur"
+        Anim.Wipe => "Wipe"
+        Anim.Flicker => "Flicker"
+        Anim.Typewriter => "Typewriter"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn anim_parse(s: str) -> Option<Anim> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "off" | "none" => .Some(Anim.Off)
+        "fade" => .Some(Anim.Fade)
+        "slideleft" => .Some(Anim.SlideLeft)
+        "slideright" => .Some(Anim.SlideRight)
+        "slideup" => .Some(Anim.SlideUp)
+        "slidedown" => .Some(Anim.SlideDown)
+        "grow" => .Some(Anim.Grow)
+        "shrink" => .Some(Anim.Shrink)
+        "pop" => .Some(Anim.Pop)
+        "spin" => .Some(Anim.Spin)
+        "drop" => .Some(Anim.Drop)
+        "blur" => .Some(Anim.Blur)
+        "wipe" => .Some(Anim.Wipe)
+        "flicker" => .Some(Anim.Flicker)
+        "typewriter" => .Some(Anim.Typewriter)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum LoopAnim { Off, Pulse, Float, Swing, Shake, Blink, Spin }
+
+/// Every LoopAnim choice, in display order.
+pub fn loopanim_all() -> Vec<LoopAnim> {
+    [LoopAnim.Off, LoopAnim.Pulse, LoopAnim.Float, LoopAnim.Swing, LoopAnim.Shake, LoopAnim.Blink, LoopAnim.Spin]
+}
+
+/// Label shown to the person.
+pub fn LoopAnim.name(v: LoopAnim) -> str {
+    match v {
+        LoopAnim.Off => "None"
+        LoopAnim.Pulse => "Pulse"
+        LoopAnim.Float => "Float"
+        LoopAnim.Swing => "Swing"
+        LoopAnim.Shake => "Shake"
+        LoopAnim.Blink => "Blink"
+        LoopAnim.Spin => "Spin"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn loopanim_parse(s: str) -> Option<LoopAnim> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "off" | "none" => .Some(LoopAnim.Off)
+        "pulse" => .Some(LoopAnim.Pulse)
+        "float" => .Some(LoopAnim.Float)
+        "swing" => .Some(LoopAnim.Swing)
+        "shake" => .Some(LoopAnim.Shake)
+        "blink" => .Some(LoopAnim.Blink)
+        "spin" => .Some(LoopAnim.Spin)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Voice { Off, Chipmunk, Deep, Robot, Phone, Echo, Hall, Radio, Vibrato }
+
+/// Every Voice choice, in display order.
+pub fn voice_all() -> Vec<Voice> {
+    [Voice.Off, Voice.Chipmunk, Voice.Deep, Voice.Robot, Voice.Phone, Voice.Echo, Voice.Hall, Voice.Radio, Voice.Vibrato]
+}
+
+/// Label shown to the person.
+pub fn Voice.name(v: Voice) -> str {
+    match v {
+        Voice.Off => "None"
+        Voice.Chipmunk => "Chipmunk"
+        Voice.Deep => "Deep voice"
+        Voice.Robot => "Robot"
+        Voice.Phone => "Telephone"
+        Voice.Echo => "Echo"
+        Voice.Hall => "Large hall"
+        Voice.Radio => "Old radio"
+        Voice.Vibrato => "Wobble"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn voice_parse(s: str) -> Option<Voice> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "off" | "none" => .Some(Voice.Off)
+        "chipmunk" => .Some(Voice.Chipmunk)
+        "deep" | "deepvoice" => .Some(Voice.Deep)
+        "robot" => .Some(Voice.Robot)
+        "phone" | "telephone" => .Some(Voice.Phone)
+        "echo" => .Some(Voice.Echo)
+        "hall" | "largehall" => .Some(Voice.Hall)
+        "radio" | "oldradio" => .Some(Voice.Radio)
+        "vibrato" | "wobble" => .Some(Voice.Vibrato)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum SlowMo { Smooth, Blend, Off }
+
+/// Every SlowMo choice, in display order.
+pub fn slowmo_all() -> Vec<SlowMo> {
+    [SlowMo.Smooth, SlowMo.Blend, SlowMo.Off]
+}
+
+/// Label shown to the person.
+pub fn SlowMo.name(v: SlowMo) -> str {
+    match v {
+        SlowMo.Smooth => "Smooth motion"
+        SlowMo.Blend => "Blend frames"
+        SlowMo.Off => "Repeat frames"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn slowmo_parse(s: str) -> Option<SlowMo> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "smooth" | "smoothmotion" => .Some(SlowMo.Smooth)
+        "blend" | "blendframes" => .Some(SlowMo.Blend)
+        "off" | "repeatframes" => .Some(SlowMo.Off)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Align { Center, Left, Right }
+
+/// Every Align choice, in display order.
+pub fn align_all() -> Vec<Align> {
+    [Align.Center, Align.Left, Align.Right]
+}
+
+/// Label shown to the person.
+pub fn Align.name(v: Align) -> str {
+    match v {
+        Align.Center => "Centre"
+        Align.Left => "Left"
+        Align.Right => "Right"
+    }
+}
+
+/// Reads an id or label (case, spaces and dashes ignored).
+pub fn align_parse(s: str) -> Option<Align> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "").replace("-", "").replace("_", "")
+    match k {
+        "center" | "centre" => .Some(Align.Center)
+        "left" => .Some(Align.Left)
+        "right" => .Some(Align.Right)
+        _ => .None
+    }
+}
+

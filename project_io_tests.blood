@@ -1,0 +1,51 @@
+namespace snip
+
+test "project survives a JSON round trip" {
+    let p = project_new()
+    let mid = p.id()
+    p.media.push(Media {
+        id: mid, path: "a.mp4", name: "a", kind: MediaKind.Video, dur: 10.0, w: 1920, h: 1080, fps: 30.0,
+        has_audio: true, codec: "h264", hdr: false, proxy: .None, missing: false,
+    })
+    let c = p.make_clip(mid, 0) ?? { return }
+    let cid = p.insert(0, c)
+    p.tracks[0].clips[0].props.v[P_BLUR] = 12.0
+    p.tracks[0].clips[0].props.set_key(P_POS_X, 5, 3.0)
+    p.tracks[0].clips[0].trans = .Some(Transition { kind: TransKind.Glitch, len: 10 })
+    p.tracks[0].clips[0].blend = Blend.Screen
+    let title = clip_new(p.id(), "t", Src.Text { style: text_default() }, 0, 30)
+    p.insert(1, title)
+    p.markers.push(Marker { f: 7, name: "beat" })
+    p.range = .Some(Span { a: 0, b: 90 })
+    let text = project_to_json(p)
+    let q = project_from_json(text) catch { std.json.Bad { .. } => project_new() }
+    assert q.tracks[0].clips[0].id == cid
+    assert q.tracks[0].clips[0].props.v[P_BLUR] == 12.0
+    assert q.tracks[0].clips[0].props.key_at(P_POS_X, 5) is .Some(_)
+    assert q.tracks[0].clips[0].blend == Blend.Screen
+    assert q.tracks[0].clips[0].trans is .Some(_)
+    assert q.tracks[1].clips[0].is_text()
+    assert q.markers.len() == 1
+    assert q.range is .Some(_)
+    assert q.media[0].codec == "h264"
+    assert project_to_json(q) == text
+}
+
+test "srt parses tags, windows line endings and decimals" {
+    let v = parse_srt("1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Hi</i>\r\nthere\r\n\r\n2\n00:01:00.000 --> 00:01:02.000\nHello\n")
+    assert v.len() == 2
+    assert v[0].a == 1.5
+    assert v[0].b == 3.0
+    assert v[0].text == "Hi\nthere"
+    assert v[1].a == 60.0
+}
+
+test "srt writes title clips in time order" {
+    let p = project_new()
+    let a = clip_new(p.id(), "a", Src.Text { style: TextStyle { text: "Second", ..text_default() } }, 60, 30)
+    let b = clip_new(p.id(), "b", Src.Text { style: TextStyle { text: "First", ..text_default() } }, 0, 30)
+    p.insert(0, a)
+    p.insert(1, b)
+    let s = write_srt(p)
+    assert s == "1\n00:00:00,000 --> 00:00:01,000\nFirst\n\n2\n00:00:02,000 --> 00:00:03,000\nSecond\n\n"
+}

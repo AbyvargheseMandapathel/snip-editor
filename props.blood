@@ -1,0 +1,311 @@
+/// Keyframes and per-clip parameter values. Only non-default values are written to disk
+/// (see `project_json.blood`).
+namespace snip
+
+/// Easing between two keyframes.
+@derive(Eq, Show, Copy, std.Json)
+pub enum Ease { Linear, Smooth, In, Out, Hold, Bounce, Overshoot, Elastic }
+
+/// Every easing, in the order the keyframe editor lists them.
+pub fn ease_all() -> Vec<Ease> {
+    [Ease.Smooth, Ease.Linear, Ease.In, Ease.Out, Ease.Hold, Ease.Overshoot, Ease.Bounce, Ease.Elastic]
+}
+
+/// Name shown to the person.
+pub fn Ease.name(e: Ease) -> str {
+    match e {
+        Ease.Linear => "Linear"
+        Ease.Smooth => "Smooth"
+        Ease.In => "Ease in"
+        Ease.Out => "Ease out"
+        Ease.Hold => "Hold"
+        Ease.Bounce => "Bounce"
+        Ease.Overshoot => "Overshoot"
+        Ease.Elastic => "Elastic"
+    }
+}
+
+/// Parses a name used by the AI tools (case-insensitive, spaces ignored).
+pub fn ease_parse(s: str) -> Option<Ease> {
+    let k = std.text.ascii_lower_str(s).replace(" ", "")
+    match k {
+        "linear" => .Some(Ease.Linear)
+        "smooth" => .Some(Ease.Smooth)
+        "in" | "easein" => .Some(Ease.In)
+        "out" | "easeout" => .Some(Ease.Out)
+        "hold" => .Some(Ease.Hold)
+        "bounce" => .Some(Ease.Bounce)
+        "overshoot" => .Some(Ease.Overshoot)
+        "elastic" => .Some(Ease.Elastic)
+        _ => .None
+    }
+}
+
+/// The bounce easing (out-bounce, 0 to 1).
+pub fn bounce(t: f64) -> f64 {
+    let n = 7.5625
+    let d = 2.75
+    if t < 1.0 / d {
+        n * t * t
+    } else if t < 2.0 / d {
+        let u = t - 1.5 / d
+        n * u * u + 0.75
+    } else if t < 2.5 / d {
+        let u = t - 2.25 / d
+        n * u * u + 0.9375
+    } else {
+        let u = t - 2.625 / d
+        n * u * u + 0.984375
+    }
+}
+
+/// Maps progress `t` (clamped to 0..1) through the easing.
+pub fn Ease.apply(e: Ease, t0: f64) -> f64 {
+    let t = std.f64.clamp(t0, 0.0, 1.0)
+    match e {
+        Ease.Linear => t
+        Ease.Smooth => t * t * (3.0 - 2.0 * t)
+        Ease.In => t * t * t
+        Ease.Out => {
+            let u = 1.0 - t
+            1.0 - u * u * u
+        }
+        Ease.Hold => 0.0
+        Ease.Bounce => bounce(t)
+        Ease.Overshoot => {
+            let u = t - 1.0
+            1.0 + 2.7 * u * u * u + 1.7 * u * u
+        }
+        Ease.Elastic => {
+            if t <= 0.0 || t >= 1.0 {
+                t
+            } else {
+                1.0 + std.f64.pow(2.0, -10.0 * t) * std.f64.sin((t * 10.0 - 0.75) * std.f64.TAU / 3.0)
+            }
+        }
+    }
+}
+
+/// A keyframe: frame, value, and the easing used from this key to the next.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Key {
+    pub f: i64
+    pub v: f64
+    pub ease: Ease
+}
+
+/// The keys of one parameter, sorted by frame.
+@derive(Show, std.Json)
+pub struct ParamKeys {
+    pub p: u64
+    pub ks: Vec<Key>
+}
+
+/// Parameter values plus optional keyframes per parameter.
+@derive(Show, std.Json)
+pub struct Props {
+    pub v: Vec<f64>
+    pub keys: Vec<ParamKeys>
+}
+
+/// All parameters at their defaults, no keys.
+pub fn props_default() -> Props {
+    let v: Vec<f64> = []
+    let t = param_table()
+    for i in 0..t.len() {
+        v.push(t[i].def)
+    }
+    let keys: Vec<ParamKeys> = []
+    Props { v, keys }
+}
+
+/// A copy with the same values and keys.
+pub fn Props.copy_of(p: Props) -> Props {
+    let keys: Vec<ParamKeys> = []
+    for i in 0..p.keys.len() {
+        keys.push(ParamKeys { p: p.keys[i].p, ks: p.keys[i].ks.clone() })
+    }
+    Props { v: p.v.clone(), keys }
+}
+
+/// Index of the key list of `p`, if it has keys.
+priv fn Props.slot(props: Props, p: u64) -> Option<u64> {
+    for i in 0..props.keys.len() {
+        if props.keys[i].p == p { return .Some(i) }
+    }
+    .None
+}
+
+/// The current stored value (ignores keys).
+pub fn Props.get(props: Props, p: u64) -> f64 { props.v[p] }
+
+/// True when the parameter has at least one key.
+pub fn Props.keyed(props: Props, p: u64) -> bool {
+    match props.slot(p) {
+        .Some(i) => props.keys[i].ks.len() > 0
+        .None => false
+    }
+}
+
+/// Value of `p` at (fractional) clip frame `f`, following its keys.
+pub fn Props.at(props: Props, p: u64, f: f64) -> f64 {
+    let .Some(i) = props.slot(p) else { return props.v[p] }
+    let ks = props.keys[i].ks
+    let n = ks.len()
+    if n == 0 { return props.v[p] }
+    if f <= ks[0].f.to_f64() { return ks[0].v }
+    for j in 0..(n - 1) {
+        let a = ks[j]
+        let b = ks[j + 1]
+        if f < b.f.to_f64() {
+            let span = std.f64.max((b.f - a.f).to_f64(), 1.0)
+            let t = (f - a.f.to_f64()) / span
+            return a.v + (b.v - a.v) * a.ease.apply(t)
+        }
+    }
+    ks[n - 1].v
+}
+
+/// All parameters at frame `f`.
+pub fn Props.eval(props: Props, f: f64) -> Vec<f64> {
+    let out = props.v.clone()
+    for i in 0..props.keys.len() {
+        let p = props.keys[i].p
+        out[p] = props.at(p, f)
+    }
+    out
+}
+
+/// Sets or replaces the key at `f`.
+pub fn Props.set_key(mut props: Props, p: u64, f: i64, v: f64) {
+    let .Some(i) = props.slot(p) else {
+        let ks: Vec<Key> = []
+        ks.push(Key { f, v, ease: Ease.Smooth })
+        props.keys.push(ParamKeys { p, ks })
+        return
+    }
+    let n = props.keys[i].ks.len()
+    for j in 0..n {
+        if props.keys[i].ks[j].f == f {
+            props.keys[i].ks[j].v = v
+            return
+        }
+    }
+    props.keys[i].ks.push(Key { f, v, ease: Ease.Smooth })
+    props.keys[i].ks.sort_by { a, b => std.Ord.cmp(a.f, b.f) }
+}
+
+/// Sets a value; when the parameter is key-framed this writes a key at `f`.
+pub fn Props.set(mut props: Props, p: u64, f: i64, v: f64) {
+    if props.keyed(p) { props.set_key(p, f, v) } else { props.v[p] = v }
+}
+
+/// Position of the key at frame `f`, if any.
+pub fn Props.key_at(props: Props, p: u64, f: i64) -> Option<u64> {
+    let .Some(i) = props.slot(p) else { return .None }
+    for j in 0..props.keys[i].ks.len() {
+        if props.keys[i].ks[j].f == f { return .Some(j) }
+    }
+    .None
+}
+
+/// Removes the key at `f`. Removing the last key leaves its value as the plain value.
+pub fn Props.remove_key(mut props: Props, p: u64, f: i64) {
+    let .Some(i) = props.slot(p) else { return }
+    let .Some(j) = props.key_at(p, f) else { return }
+    let v = props.keys[i].ks[j].v
+    let rest: Vec<Key> = []
+    for k in 0..props.keys[i].ks.len() {
+        if k != j { rest.push(props.keys[i].ks[k]) }
+    }
+    if rest.len() == 0 {
+        drop_slot(mut props, i)
+        props.v[p] = v
+    } else {
+        props.keys[i].ks = rest
+    }
+}
+
+priv fn drop_slot(mut props: Props, i: u64) {
+    let keep: Vec<ParamKeys> = []
+    for k in 0..props.keys.len() {
+        if k != i { keep.push(ParamKeys { p: props.keys[k].p, ks: props.keys[k].ks.clone() }) }
+    }
+    props.keys = keep
+}
+
+/// Turns off animation for `p`, keeping its value at frame `f`.
+pub fn Props.clear_keys(mut props: Props, p: u64, f: f64) {
+    let v = props.at(p, f)
+    let .Some(i) = props.slot(p) else { return }
+    drop_slot(mut props, i)
+    props.v[p] = v
+}
+
+/// Moves every key by `by` frames.
+pub fn Props.shift_keys(mut props: Props, by: i64) {
+    for i in 0..props.keys.len() {
+        for j in 0..props.keys[i].ks.len() {
+            props.keys[i].ks[j].f += by
+        }
+    }
+}
+
+/// Stretches every key in time by ratio `r`; keys landing on the same frame merge.
+pub fn Props.scale_keys(mut props: Props, r: f64) {
+    for i in 0..props.keys.len() {
+        let out: Vec<Key> = []
+        for j in 0..props.keys[i].ks.len() {
+            let k = props.keys[i].ks[j]
+            let nf = std.f64.round(k.f.to_f64() * r).to_i64()
+            if out.len() > 0 && out[out.len() - 1].f == nf { continue }
+            out.push(Key { f: nf, v: k.v, ease: k.ease })
+        }
+        props.keys[i].ks = out
+    }
+}
+
+/// Moves the listed keys together by `df` frames and `dv` value. A key landing on another
+/// one of the same setting replaces it.
+pub fn Props.move_keys(mut props: Props, which: [(u64, i64)], df: i64, dv: f64) {
+    let table = param_table()
+    for i in 0..props.keys.len() {
+        let p = props.keys[i].p
+        let moved: Vec<Key> = []
+        let rest: Vec<Key> = []
+        for j in 0..props.keys[i].ks.len() {
+            let k = props.keys[i].ks[j]
+            let mut_hit = false
+            for w in 0..which.len() {
+                if which[w].0 == p && which[w].1 == k.f { mut_hit = true }
+            }
+            if mut_hit { moved.push(k) } else { rest.push(k) }
+        }
+        if moved.len() == 0 { continue }
+        let info = table[p]
+        for m in 0..moved.len() {
+            moved[m].f = std.num.max(moved[m].f + df, 0)
+            moved[m].v = std.f64.clamp(moved[m].v + dv, info.min, info.max)
+        }
+        let merged: Vec<Key> = []
+        for r in 0..rest.len() {
+            let clash = false
+            for m in 0..moved.len() {
+                if moved[m].f == rest[r].f { clash = true }
+            }
+            if !clash { merged.push(rest[r]) }
+        }
+        for m in 0..moved.len() { merged.push(moved[m]) }
+        merged.sort_by { a, b => std.Ord.cmp(a.f, b.f) }
+        props.keys[i].ks = merged
+    }
+}
+
+/// Back to the default value with no keys.
+pub fn Props.reset(mut props: Props, p: u64) {
+    match props.slot(p) {
+        .Some(i) => drop_slot(mut props, i)
+        .None => ()
+    }
+    props.v[p] = param_table()[p].def
+}

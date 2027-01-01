@@ -1,0 +1,78 @@
+namespace snip
+
+priv fn two_clips() -> Project {
+    let p = project_new()
+    let mid = p.id()
+    p.media.push(Media {
+        id: mid, path: "a.mp4", name: "a", kind: MediaKind.Video, dur: 10.0, w: 1920, h: 1080, fps: 30.0,
+        has_audio: true, codec: "", hdr: false, proxy: .None, missing: false,
+    })
+    let c = p.make_clip(mid, 0) ?? { return p }
+    let id = p.insert(0, c)
+    let _b = p.split(id, 100)
+    p
+}
+
+test "one clip gives one layer" {
+    let p = two_clips()
+    let items = scene_build(p, 50.0)
+    assert items.len() == 1
+    match items[0] {
+        Item.One { layer } => assert layer.p[P_OPACITY] == 100.0
+        _ => assert false
+    }
+}
+
+test "nothing shows past the end" {
+    let p = two_clips()
+    assert scene_build(p, 400.0).len() == 0
+}
+
+test "a transition replaces the cut with a blend of both clips" {
+    let p = two_clips()
+    p.tracks[0].clips[1].trans = .Some(Transition { kind: TransKind.Crossfade, len: 20 })
+    let items = scene_build(p, 100.0)
+    assert items.len() == 1
+    match items[0] {
+        Item.Trans { a, b, kind, p: prog } => {
+            assert kind == TransKind.Crossfade
+            assert a is .Some(_)
+            assert b is .Some(_)
+            assert prog > 0.4 && prog < 0.6
+        }
+        _ => assert false
+    }
+}
+
+test "fade in lowers opacity at the first frame" {
+    let p = two_clips()
+    p.tracks[0].clips[0].fade_in = 30
+    let items = scene_build(p, 0.0)
+    match items[0] {
+        Item.One { layer } => assert layer.p[P_OPACITY] < 5.0 || items.len() == 0
+        _ => ()
+    }
+}
+
+test "hidden tracks and disabled clips draw nothing" {
+    let p = two_clips()
+    p.tracks[0].hidden = true
+    assert scene_build(p, 50.0).len() == 0
+    p.tracks[0].hidden = false
+    p.tracks[0].clips[0].disabled = true
+    assert scene_build(p, 50.0).len() == 0
+}
+
+test "slow motion asks for in-between pictures" {
+    let p = two_clips()
+    let id = p.tracks[0].clips[0].id
+    p.set_speed(id, 0.25)
+    let items = scene_build(p, 10.0)
+    match items[0] {
+        Item.One { layer } => match layer.content {
+            Content.Media { mix, .. } => assert mix == 2
+            _ => assert false
+        }
+        _ => assert false
+    }
+}

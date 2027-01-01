@@ -1,0 +1,808 @@
+/// The project document: media, tracks, clips, speed curves and the edit operations on them.
+/// Every edit is a plain function on `Project`, so it can be tested without a window and the AI
+/// tools (`tools.blood`) get undo and argument checks for free.
+namespace snip
+
+/// An 8-bit colour with alpha.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Opaque colour.
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgba { Rgba { r, g, b, a: 255 } }
+
+/// Text look. Sizes are for a 1080-pixel-high picture.
+@derive(Eq, Show, std.Json)
+pub struct TextStyle {
+    pub text: str
+    pub font: str
+    pub size: f64
+    pub bold: bool
+    pub italic: bool
+    pub align: Align
+    pub color: Rgba
+    pub gradient: Option<Rgba>
+    pub line_height: f64
+    pub spacing: f64
+    pub stroke: f64
+    pub stroke_color: Rgba
+    pub shadow: f64
+    pub shadow_dist: f64
+    pub shadow_color: Rgba
+    pub bg: Option<Rgba>
+    pub bg_pad: f64
+    pub bg_round: f64
+    pub wrap: f64
+    pub caption: bool
+}
+
+/// The plain title style.
+pub fn text_default() -> TextStyle {
+    TextStyle {
+        text: "Your title", font: "", size: 96.0, bold: true, italic: false, align: Align.Center,
+        color: Rgba { r: 255, g: 255, b: 255, a: 255 }, gradient: .None, line_height: 1.2, spacing: 0.0,
+        stroke: 0.0, stroke_color: Rgba { r: 0, g: 0, b: 0, a: 255 },
+        shadow: 0.0, shadow_dist: 6.0, shadow_color: Rgba { r: 0, g: 0, b: 0, a: 180 },
+        bg: .None, bg_pad: 24.0, bg_round: 16.0, wrap: 90.0, caption: false,
+    }
+}
+
+/// What a clip shows.
+@derive(Eq, Show, std.Json)
+pub enum Src {
+    Media { id: u64 }
+    Text { style: TextStyle }
+    Solid { c: Rgba }
+    Gradient { a: Rgba, b: Rgba }
+    /// Colour settings and effects of this clip change everything below it.
+    Adjust
+}
+
+/// Sound settings of a clip.
+@derive(Eq, Show, Copy, std.Json)
+pub struct AudioFx {
+    pub denoise: f64
+    pub enhance: bool
+    pub bass: f64
+    pub treble: f64
+    pub voice: Voice
+    pub level: bool
+    pub keep_pitch: bool
+}
+
+/// No sound processing.
+pub fn audiofx_default() -> AudioFx {
+    AudioFx { denoise: 0.0, enhance: false, bass: 0.0, treble: 0.0, voice: Voice.Off, level: false, keep_pitch: true }
+}
+
+/// A transition at the start of a clip.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Transition {
+    pub kind: TransKind
+    pub len: i64
+}
+
+/// One clip on a track. Times are frames at the project rate.
+@derive(Show, std.Json)
+pub struct Clip {
+    pub id: u64
+    pub name: str
+    pub start: i64
+    pub len: i64
+    pub src: Src
+    /// Position inside the source, in source seconds, at the first frame of the clip.
+    pub in_s: f64
+    pub speed: f64
+    /// Speed curve: multiplies `speed`. Keys are in clip frames and may lie outside the visible part after trimming.
+    pub ramp: Vec<Key>
+    pub slowmo: SlowMo
+    pub props: Props
+    pub blend: Blend
+    pub mask: MaskShape
+    pub mask_invert: bool
+    pub flip_h: bool
+    pub flip_v: bool
+    pub fill: bool
+    pub bg_fill: BgFill
+    pub key_color: Option<Rgba>
+    pub lut: Option<str>
+    pub trans: Option<Transition>
+    pub anim_in: Anim
+    pub anim_in_len: i64
+    pub anim_out: Anim
+    pub anim_out_len: i64
+    pub anim_loop: LoopAnim
+    pub fade_in: i64
+    pub fade_out: i64
+    pub freeze: bool
+    pub muted: bool
+    pub disabled: bool
+    pub afx: AudioFx
+}
+
+/// A fresh clip with every setting at its default.
+pub fn clip_new(id: u64, name: str, src: Src, start: i64, len: i64) -> Clip {
+    Clip {
+        id, name: name.clone(), start, len: std.num.max(len, 1), src: src.clone(), in_s: 0.0, speed: 1.0, ramp: [], slowmo: SlowMo.Smooth,
+        props: props_default(), blend: Blend.Normal, mask: MaskShape.Off, mask_invert: false,
+        flip_h: false, flip_v: false, fill: false, bg_fill: BgFill.Off, key_color: .None, lut: .None, trans: .None,
+        anim_in: Anim.Off, anim_in_len: 15, anim_out: Anim.Off, anim_out_len: 15, anim_loop: LoopAnim.Off,
+        fade_in: 0, fade_out: 0, freeze: false, muted: false, disabled: false, afx: audiofx_default(),
+    }
+}
+
+// ---------------------------------------------------------------- speed curves
+
+/// Speed multiplier of a curve at clip frame `f` (1 when there is no curve).
+pub fn ramp_at(k: [Key], f: f64) -> f64 {
+    if k.len() == 0 { return 1.0 }
+    if f <= k[0].f.to_f64() { return k[0].v }
+    for i in 0..(k.len() - 1) {
+        let a = k[i]
+        let b = k[i + 1]
+        if f < b.f.to_f64() {
+            let u = (f - a.f.to_f64()) / std.num.max((b.f - a.f).to_f64(), 1.0)
+            let e = match a.ease {
+                Ease.Linear => u
+                Ease.Hold => 0.0
+                _ => u * u * (3.0 - 2.0 * u)
+            }
+            return a.v + (b.v - a.v) * e
+        }
+    }
+    k[k.len() - 1].v
+}
+
+/// Area under the speed curve from its first key to `f`. Exact, so a cut in the middle of a ramp is seamless.
+pub fn ramp_sum(k: [Key], f: f64) -> f64 {
+    let f0 = k[0].f.to_f64()
+    if f <= f0 { return (f - f0) * k[0].v }
+    let s = 0.0
+    for i in 0..(k.len() - 1) {
+        let a = k[i]
+        let b = k[i + 1]
+        let n = (b.f - a.f).to_f64()
+        if n <= 0.0 { continue }
+        let u = std.f64.min((f - a.f.to_f64()) / n, 1.0)
+        let v = a.v
+        let d = b.v - a.v
+        let shape = match a.ease {
+            Ease.Linear => u * u / 2.0
+            Ease.Hold => 0.0
+            _ => u * u * u - u * u * u * u / 2.0
+        }
+        s += n * (v * u + d * shape)
+        if f < b.f.to_f64() { return s }
+    }
+    let l = k[k.len() - 1]
+    s + (f - l.f.to_f64()) * l.v
+}
+
+/// Source frames used by `n` frames of a curve starting at its first key.
+pub fn ramp_area(k: [Key], n: f64) -> f64 {
+    if k.len() == 0 { n } else { ramp_sum(k, n) - ramp_sum(k, 0.0) }
+}
+
+/// A ready-made speed curve: name and (place in the clip 0..1, speed) points.
+pub struct RampPreset {
+    pub name: str
+    pub pts: Vec<(f64, f64)>
+}
+
+/// The built-in speed curves.
+pub fn ramp_presets() -> Vec<RampPreset> {
+    [
+        RampPreset { name: "Slow middle", pts: [(0.0, 2.0), (0.32, 2.0), (0.42, 0.3), (0.62, 0.3), (0.72, 2.0), (1.0, 2.0)] },
+        RampPreset { name: "Hero", pts: [(0.0, 1.0), (0.3, 1.0), (0.45, 0.25), (0.8, 0.25), (1.0, 1.0)] },
+        RampPreset { name: "Bullet", pts: [(0.0, 4.0), (0.3, 4.0), (0.38, 0.2), (0.66, 0.2), (0.74, 4.0), (1.0, 4.0)] },
+        RampPreset { name: "Speed up", pts: [(0.0, 0.5), (1.0, 3.0)] },
+        RampPreset { name: "Slow down", pts: [(0.0, 3.0), (1.0, 0.4)] },
+        RampPreset { name: "Fast start", pts: [(0.0, 5.0), (0.3, 1.0), (1.0, 1.0)] },
+        RampPreset { name: "Fast end", pts: [(0.0, 1.0), (0.7, 1.0), (1.0, 5.0)] },
+        RampPreset { name: "Montage", pts: [(0.0, 1.0), (0.15, 3.5), (0.3, 0.5), (0.5, 3.5), (0.65, 0.5), (0.85, 3.5), (1.0, 1.0)] },
+    ]
+}
+
+// ---------------------------------------------------------------- clip maths
+
+/// Last frame (exclusive).
+pub fn Clip.end(c: Clip) -> i64 { c.start + c.len }
+
+/// The media id when the clip shows a file.
+pub fn Clip.media(c: Clip) -> Option<u64> {
+    match c.src {
+        Src.Media { id } => .Some(id)
+        _ => .None
+    }
+}
+
+/// True for title and caption clips.
+pub fn Clip.is_text(c: Clip) -> bool {
+    match c.src {
+        Src.Text { .. } => true
+        _ => false
+    }
+}
+
+/// Source frames (at project rate) used by the first `n` frames of the clip.
+pub fn Clip.span(c: Clip, n: f64) -> f64 {
+    if c.ramp.len() == 0 { c.speed * n } else { c.speed * (ramp_sum(c.ramp, n) - ramp_sum(c.ramp, 0.0)) }
+}
+
+/// Source seconds for a (fractional) timeline frame.
+pub fn Clip.src_time(c: Clip, f: f64, fps: f64) -> f64 {
+    if c.freeze { c.in_s } else { c.in_s + c.span(f - c.start.to_f64()) / fps }
+}
+
+/// Speed at a clip-relative frame.
+pub fn Clip.rate(c: Clip, lf: f64) -> f64 { c.speed * ramp_at(c.ramp, lf) }
+
+/// Source seconds the whole clip uses.
+pub fn Clip.src_len(c: Clip, fps: f64) -> f64 { c.span(c.len.to_f64()) / fps }
+
+/// The speed curve as (place in the clip 0..1, speed), always with a point at both ends.
+pub fn Clip.ramp_points(c: Clip) -> Vec<(f64, f64)> {
+    let n = std.num.max(c.len, 1).to_f64()
+    let v: Vec<(f64, f64)> = []
+    v.push((0.0, ramp_at(c.ramp, 0.0)))
+    for i in 0..c.ramp.len() {
+        let k = c.ramp[i]
+        if k.f > 0 && k.f < c.len { v.push((k.f.to_f64() / n, k.v)) }
+    }
+    v.push((1.0, ramp_at(c.ramp, n)))
+    v
+}
+
+/// Clip-relative frame at which `n` source frames have been used (the inverse of `span`).
+pub fn Clip.unspan(c: Clip, n: f64) -> f64 {
+    if c.ramp.len() == 0 { return n / c.speed }
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let d = if n >= 0.0 { 1.0 } else { -1.0 }
+    let step: f64 = 64.0
+    while (c.span(b) - n) * d < 0.0 && step < 1.0e9 {
+        a = b
+        b += d * step
+        step *= 2.0
+    }
+    for _ in 0..52 {
+        let m = (a + b) / 2.0
+        if (c.span(m) - n) * d < 0.0 { a = m } else { b = m }
+    }
+    (a + b) / 2.0
+}
+
+/// Timeline frame that shows source time `s`.
+pub fn Clip.frame_of(c: Clip, s: f64, fps: f64) -> i64 {
+    c.start + std.f64.round(c.unspan((s - c.in_s) * fps)).to_i64()
+}
+
+// ---------------------------------------------------------------- tracks and media
+
+/// Video or audio track.
+@derive(Eq, Show, Copy, std.Json)
+pub enum TrackKind { Video, Audio }
+
+/// A row of clips, sorted by start time.
+@derive(Show, std.Json)
+pub struct Track {
+    pub id: u64
+    pub kind: TrackKind
+    pub name: str
+    pub muted: bool
+    pub hidden: bool
+    pub locked: bool
+    pub volume: f64
+    pub clips: Vec<Clip>
+}
+
+/// What a media file is.
+@derive(Eq, Show, Copy, std.Json)
+pub enum MediaKind { Video, Audio, Image }
+
+/// An imported file.
+@derive(Show, std.Json)
+pub struct Media {
+    pub id: u64
+    pub path: str
+    pub name: str
+    pub kind: MediaKind
+    pub dur: f64
+    pub w: u32
+    pub h: u32
+    pub fps: f64
+    pub has_audio: bool
+    pub codec: str
+    pub hdr: bool
+    pub proxy: Option<str>
+    pub missing: bool
+}
+
+/// File used while editing: the light proxy when there is one.
+pub fn Media.edit_path(m: Media) -> str {
+    match m.proxy {
+        .Some(p) => p.clone()
+        .None => m.path.clone()
+    }
+}
+
+/// A named point on the timeline.
+@derive(Eq, Show, std.Json)
+pub struct Marker {
+    pub f: i64
+    pub name: str
+}
+
+/// Sort clips by start time.
+pub fn Track.sort(mut t: Track) {
+    t.clips.sort_by { a, b => std.Ord.cmp(a.start, b.start) }
+}
+
+/// The clip showing at frame `f`.
+pub fn Track.clip_at(t: Track, f: i64) -> Option<u64> {
+    for i in 0..t.clips.len() {
+        if t.clips[i].start <= f && f < t.clips[i].end() { return .Some(i) }
+    }
+    .None
+}
+
+/// True when nothing (apart from `ignore`) overlaps [start, start + len).
+pub fn Track.is_free(t: Track, start: i64, len: i64, ignore: Vec<u64>) -> bool {
+    for i in 0..t.clips.len() {
+        let c = t.clips[i]
+        if ignore.contains(c.id) { continue }
+        if !(c.end() <= start || c.start >= start + len) { return false }
+    }
+    true
+}
+
+/// Index of the clip that ends exactly where `c` starts.
+pub fn Track.prev_touching(t: Track, id: u64, start: i64) -> Option<u64> {
+    for i in 0..t.clips.len() {
+        if t.clips[i].end() == start && t.clips[i].id != id { return .Some(i) }
+    }
+    .None
+}
+
+/// End of the last clip.
+pub fn Track.end(t: Track) -> i64 {
+    let e = 0
+    for i in 0..t.clips.len() {
+        if t.clips[i].end() > e { e = t.clips[i].end() }
+    }
+    e
+}
+
+// ---------------------------------------------------------------- project
+
+/// The whole document.
+@derive(Show, std.Json)
+pub struct Project {
+    pub version: u32
+    pub name: str
+    pub w: u32
+    pub h: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub bg: Rgba
+    pub media: Vec<Media>
+    pub tracks: Vec<Track>
+    pub markers: Vec<Marker>
+    pub range: Option<Span>
+    pub next_id: u64
+}
+
+/// An empty project with two video and two audio tracks.
+pub fn project_new() -> Project {
+    let p = Project {
+        version: 1, name: "Untitled", w: 1920, h: 1080, fps_num: 30, fps_den: 1, bg: rgb(0, 0, 0),
+        media: [], tracks: [], markers: [], range: .None, next_id: 1,
+    }
+    p.add_track(TrackKind.Video)
+    p.add_track(TrackKind.Video)
+    p.add_track(TrackKind.Audio)
+    p.add_track(TrackKind.Audio)
+    p
+}
+
+/// Frames per second.
+pub fn Project.fps(p: Project) -> f64 { p.fps_num.to_f64() / p.fps_den.to_f64() }
+
+/// Seconds at frame `f`.
+pub fn Project.secs(p: Project, f: i64) -> f64 { f.to_f64() * p.fps_den.to_f64() / p.fps_num.to_f64() }
+
+/// Nearest frame for `s` seconds.
+pub fn Project.frames(p: Project, s: f64) -> i64 { std.f64.round(s * p.fps()).to_i64() }
+
+/// A new unique id.
+pub fn Project.id(mut p: Project) -> u64 {
+    p.next_id += 1
+    p.next_id
+}
+
+/// Length of the timeline in frames.
+pub fn Project.len(p: Project) -> i64 {
+    let e = 0
+    for i in 0..p.tracks.len() {
+        let t = p.tracks[i].end()
+        if t > e { e = t }
+    }
+    e
+}
+
+/// Index of a media file.
+pub fn Project.media_ix(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.media.len() {
+        if p.media[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// (track, clip) position of a clip.
+pub fn Project.locate(p: Project, id: u64) -> Option<(u64, u64)> {
+    for t in 0..p.tracks.len() {
+        for i in 0..p.tracks[t].clips.len() {
+            if p.tracks[t].clips[i].id == id { return .Some((t, i)) }
+        }
+    }
+    .None
+}
+
+/// A copy of a clip.
+pub fn Project.clip(p: Project, id: u64) -> Option<Clip> {
+    let .Some(loc) = p.locate(id) else { return .None }
+    .Some(p.tracks[loc.0].clips[loc.1].clone())
+}
+
+/// Media of a clip, when it shows a file.
+pub fn Project.clip_media(p: Project, c: Clip) -> Option<u64> {
+    let .Some(mid) = c.media() else { return .None }
+    p.media_ix(mid)
+}
+
+/// Video tracks are kept first (bottom to top), then audio tracks. Returns the track's index.
+pub fn Project.add_track(mut p: Project, kind: TrackKind) -> u64 {
+    let id = p.id()
+    let n: u64 = 1
+    let videos: u64 = 0
+    for i in 0..p.tracks.len() {
+        if p.tracks[i].kind == kind { n += 1 }
+        if p.tracks[i].kind == TrackKind.Video { videos += 1 }
+    }
+    let label = if kind == TrackKind.Video { "V" } else { "A" }
+    let t = Track { id, kind, name: "$label$n", muted: false, hidden: false, locked: false, volume: 1.0, clips: [] }
+    let at = if kind == TrackKind.Video { videos } else { p.tracks.len() }
+    insert_at(mut p.tracks, at, t)
+    at
+}
+
+/// `Vec.insert` without the failure: `i` is clamped to the end.
+pub fn insert_at<T>(mut v: Vec<T>, i: u64, move x: T) {
+    if i >= v.len() {
+        v.push(x)
+        return
+    }
+    v.insert(i, x) catch { std.NotFound => () }
+}
+
+/// Longest the clip can be, limited by how much source there is. `None` means unlimited.
+pub fn Project.max_len(p: Project, c: Clip) -> Option<i64> {
+    let .Some(mi) = p.clip_media(c) else { return .None }
+    let m = p.media[mi].clone()
+    if m.kind == MediaKind.Image || c.freeze { return .None }
+    let avail = std.num.max(m.dur - c.in_s, 0.0)
+    let f = std.f64.floor(c.unspan(avail * p.fps()) + 0.01)
+    .Some(std.num.max(f.to_i64(), 1))
+}
+
+/// A clip for a media file, at `start`.
+pub fn Project.make_clip(mut p: Project, media: u64, start: i64) -> Option<Clip> {
+    let .Some(mi) = p.media_ix(media) else { return .None }
+    let m = p.media[mi].clone()
+    let len = if m.kind == MediaKind.Image { p.frames(4.0) } else { std.num.max(std.f64.floor(m.dur * p.fps() + 0.01).to_i64(), 1) }
+    let id = p.id()
+    .Some(clip_new(id, m.name, Src.Media { id: media }, start, len))
+}
+
+/// Finds a track of the right kind with room at `start`, making a new one if needed.
+pub fn Project.free_track(mut p: Project, kind: TrackKind, start: i64, len: i64, prefer: Option<u64>) -> u64 {
+    if prefer is .Some(i) {
+        if i < p.tracks.len() && p.tracks[i].kind == kind && !p.tracks[i].locked && p.tracks[i].is_free(start, len, []) { return i }
+    }
+    let from = prefer ?? 0
+    for i in from..p.tracks.len() {
+        if p.tracks[i].kind == kind && !p.tracks[i].locked && p.tracks[i].is_free(start, len, []) { return i }
+    }
+    p.add_track(kind)
+}
+
+/// Puts a clip on a track, keeping it sorted. Returns the clip id.
+pub fn Project.insert(mut p: Project, track: u64, move c: Clip) -> u64 {
+    let id = c.id
+    p.tracks[track].clips.push(c)
+    p.tracks[track].sort()
+    id
+}
+
+/// Cuts a clip in two at frame `at`. Returns the id of the new right half.
+pub fn Project.split(mut p: Project, id: u64, at: i64) -> Option<u64> {
+    let .Some(loc) = p.locate(id) else { return .None }
+    let t = loc.0
+    let i = loc.1
+    let fps = p.fps()
+    let a0 = p.tracks[t].clips[i].clone()
+    if at <= a0.start || at >= a0.end() { return .None }
+    let b = a0.clone()
+    let cut = at - a0.start
+    b.id = p.id()
+    if !b.freeze { b.in_s += b.span(cut.to_f64()) / fps }
+    for k in 0..b.ramp.len() { b.ramp[k].f -= cut }
+    b.start = at
+    b.len -= cut
+    b.trans = .None
+    b.fade_in = 0
+    b.anim_in = Anim.Off
+    // Keep animated values continuous across the cut.
+    for pi in 0..b.props.keys.len() {
+        let pp = b.props.keys[pi].p
+        let v = a0.props.at(pp, cut.to_f64())
+        let ks: Vec<Key> = []
+        for k in 0..b.props.keys[pi].ks.len() {
+            let key = b.props.keys[pi].ks[k]
+            if key.f >= cut { ks.push(Key { f: key.f - cut, v: key.v, ease: key.ease }) }
+        }
+        if ks.len() == 0 || ks[0].f != 0 {
+            let with: Vec<Key> = [Key { f: 0, v, ease: Ease.Linear }]
+            for k in 0..ks.len() { with.push(ks[k]) }
+            b.props.keys[pi].ks = with
+        } else {
+            b.props.keys[pi].ks = ks
+        }
+    }
+    let bid = b.id
+    for pi in 0..a0.props.keys.len() {
+        let pp = a0.props.keys[pi].p
+        let v = a0.props.at(pp, cut.to_f64())
+        let more = false
+        let ks: Vec<Key> = []
+        for k in 0..a0.props.keys[pi].ks.len() {
+            let key = a0.props.keys[pi].ks[k]
+            if key.f > cut { more = true }
+            if key.f < cut { ks.push(key) }
+        }
+        if more || ks.len() == 0 { ks.push(Key { f: cut, v, ease: Ease.Linear }) }
+        p.tracks[t].clips[i].props.keys[pi].ks = ks
+    }
+    p.tracks[t].clips[i].len = cut
+    p.tracks[t].clips[i].fade_out = 0
+    p.tracks[t].clips[i].anim_out = Anim.Off
+    insert_at(mut p.tracks[t].clips, i + 1, b)
+    .Some(bid)
+}
+
+/// Removes clips. With `ripple`, later clips on the same track close the gap.
+pub fn Project.remove(mut p: Project, ids: Vec<u64>, ripple: bool) {
+    for t in 0..p.tracks.len() {
+        if p.tracks[t].locked { continue }
+        let shift: i64 = 0
+        let out: Vec<Clip> = []
+        for i in 0..p.tracks[t].clips.len() {
+            let c = p.tracks[t].clips[i].clone()
+            if ids.contains(c.id) {
+                if ripple { shift += c.len }
+            } else {
+                c.start -= shift
+                out.push(c)
+            }
+        }
+        p.tracks[t].clips = out
+    }
+}
+
+/// Changes the in point (left edge). Positive `d` shortens the clip.
+pub fn Project.trim_start(mut p: Project, id: u64, d0: i64, ripple: bool) {
+    let .Some(loc) = p.locate(id) else { return }
+    let t = loc.0
+    let i = loc.1
+    let fps = p.fps()
+    let prev_end = if i > 0 { p.tracks[t].clips[i - 1].end() } else { 0 }
+    let c0 = p.tracks[t].clips[i].clone()
+    let free = c0.freeze || (match p.clip_media(c0) {
+        .Some(mi) => p.media[mi].kind == MediaKind.Image
+        .None => true
+    })
+    let d = std.num.min(d0, c0.len - 1)
+    if !free { d = std.num.max(d, (std.f64.ceil(c0.unspan(-c0.in_s * fps) - 0.01)).to_i64()) }
+    if !ripple { d = std.num.max(d, prev_end - c0.start) }
+    if !free { p.tracks[t].clips[i].in_s = std.num.max(c0.in_s + c0.span(d.to_f64()) / fps, 0.0) }
+    for k in 0..p.tracks[t].clips[i].ramp.len() { p.tracks[t].clips[i].ramp[k].f -= d }
+    p.tracks[t].clips[i].len -= d
+    p.tracks[t].clips[i].props.shift_keys(-d)
+    if ripple {
+        for j in (i + 1)..p.tracks[t].clips.len() { p.tracks[t].clips[j].start -= d }
+    } else {
+        p.tracks[t].clips[i].start += d
+    }
+}
+
+/// Moves the right edge by `d` frames.
+pub fn Project.trim_end(mut p: Project, id: u64, d: i64, ripple: bool) {
+    let .Some(loc) = p.locate(id) else { return }
+    let t = loc.0
+    let i = loc.1
+    let c0 = p.tracks[t].clips[i].clone()
+    let max = p.max_len(c0)
+    let len = std.num.max(c0.len + d, 1)
+    if max is .Some(m) { len = std.num.min(len, std.num.max(m, 1)) }
+    if !ripple && i + 1 < p.tracks[t].clips.len() { len = std.num.min(len, p.tracks[t].clips[i + 1].start - c0.start) }
+    let delta = len - c0.len
+    p.tracks[t].clips[i].len = len
+    if ripple {
+        for j in (i + 1)..p.tracks[t].clips.len() { p.tracks[t].clips[j].start += delta }
+    }
+}
+
+/// Changes a clip's length, stretching its keyframes, and moves later clips along so nothing
+/// overlaps and no gap opens.
+priv fn Project.resize(mut p: Project, t: u64, i: u64, len0: i64) {
+    let len = std.num.max(len0, 1)
+    let old = p.tracks[t].clips[i].len
+    p.tracks[t].clips[i].props.scale_keys(len.to_f64() / old.to_f64())
+    let d = len - old
+    p.tracks[t].clips[i].len = len
+    let end = p.tracks[t].clips[i].start + len
+    let has_next = i + 1 < p.tracks[t].clips.len()
+    let touching = has_next && p.tracks[t].clips[i + 1].start == end - d
+    let need = if has_next { end - p.tracks[t].clips[i + 1].start } else { 0 }
+    let mv = if touching { d } else { std.num.max(need, 0) }
+    for j in (i + 1)..p.tracks[t].clips.len() { p.tracks[t].clips[j].start += mv }
+}
+
+/// Plays a clip at a new constant speed (0.1 to 16), keeping the same footage.
+pub fn Project.set_speed(mut p: Project, id: u64, speed0: f64) {
+    let .Some(loc) = p.locate(id) else { return }
+    let t = loc.0
+    let i = loc.1
+    let speed = std.f64.clamp(speed0, 0.1, 16.0)
+    let c = p.tracks[t].clips[i].clone()
+    let r = c.speed / speed
+    for k in 0..p.tracks[t].clips[i].ramp.len() {
+        p.tracks[t].clips[i].ramp[k].f = std.f64.round(c.ramp[k].f.to_f64() * r).to_i64()
+    }
+    p.tracks[t].clips[i].speed = speed
+    let len = std.f64.round(c.len.to_f64() * r).to_i64()
+    p.resize(t, i, len)
+}
+
+priv fn ramp_keys(pts: [(f64, f64)], n: f64) -> Vec<Key> {
+    let v: Vec<Key> = []
+    for i in 0..pts.len() {
+        let f = std.f64.round(pts[i].0 * n).to_i64()
+        if v.len() > 0 && v[v.len() - 1].f == f { continue }
+        v.push(Key { f, v: pts[i].1, ease: Ease.Smooth })
+    }
+    v
+}
+
+/// Gives a clip a speed curve while still showing the same stretch of footage. An empty list
+/// removes the curve.
+pub fn Project.set_ramp(mut p: Project, id: u64, pts0: [(f64, f64)]) {
+    let .Some(loc) = p.locate(id) else { return }
+    let t = loc.0
+    let i = loc.1
+    let c = p.tracks[t].clips[i].clone()
+    let used = c.span(c.len.to_f64()) / c.speed
+    let pts: Vec<(f64, f64)> = []
+    for k in 0..pts0.len() { pts.push((std.f64.clamp(pts0[k].0, 0.0, 1.0), std.f64.clamp(pts0[k].1, 0.1, 10.0))) }
+    pts.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let n = if pts.len() == 0 { used } else { used / (ramp_area(ramp_keys(pts, 10000.0), 10000.0) / 10000.0) }
+    p.tracks[t].clips[i].ramp = ramp_keys(pts, n)
+    let c2 = p.tracks[t].clips[i].clone()
+    let len = if c2.ramp.len() == 0 { n } else { c2.unspan(used * c2.speed) }
+    p.resize(t, i, std.f64.round(len).to_i64())
+}
+
+/// Rescales everything on the timeline when the frame rate changes.
+pub fn Project.set_fps(mut p: Project, num: u32, den: u32) {
+    let r = (num.to_f64() / den.to_f64()) / p.fps()
+    if std.f64.abs(r - 1.0) < 1.0e-9 { return }
+    for t in 0..p.tracks.len() {
+        for i in 0..p.tracks[t].clips.len() {
+            let c = p.tracks[t].clips[i].clone()
+            let e = scale_frame(c.end(), r)
+            let start = scale_frame(c.start, r)
+            p.tracks[t].clips[i].start = start
+            p.tracks[t].clips[i].len = std.num.max(e - start, 1)
+            p.tracks[t].clips[i].fade_in = scale_frame(c.fade_in, r)
+            p.tracks[t].clips[i].fade_out = scale_frame(c.fade_out, r)
+            p.tracks[t].clips[i].anim_in_len = scale_frame(c.anim_in_len, r)
+            p.tracks[t].clips[i].anim_out_len = scale_frame(c.anim_out_len, r)
+            if c.trans is .Some(tr) {
+                p.tracks[t].clips[i].trans = .Some(Transition { kind: tr.kind, len: std.num.max(scale_frame(tr.len, r), 2) })
+            }
+            p.tracks[t].clips[i].props.scale_keys(r)
+            for k in 0..p.tracks[t].clips[i].ramp.len() { p.tracks[t].clips[i].ramp[k].f = scale_frame(c.ramp[k].f, r) }
+        }
+    }
+    for m in 0..p.markers.len() { p.markers[m].f = scale_frame(p.markers[m].f, r) }
+    if p.range is .Some(rg) { p.range = .Some(Span { a: scale_frame(rg.a, r), b: scale_frame(rg.b, r) }) }
+    p.fps_num = num
+    p.fps_den = den
+}
+
+priv fn scale_frame(f: i64, r: f64) -> i64 { std.f64.round(f.to_f64() * r).to_i64() }
+
+/// Closes every gap on a track.
+pub fn Project.close_gaps(mut p: Project, track: u64) {
+    let at: i64 = 0
+    for i in 0..p.tracks[track].clips.len() {
+        p.tracks[track].clips[i].start = at
+        at = p.tracks[track].clips[i].end()
+    }
+}
+
+/// Snap targets: clip edges, markers and zero, sorted and unique.
+pub fn Project.edges(p: Project, ignore: Vec<u64>) -> Vec<i64> {
+    let v: Vec<i64> = [0]
+    for t in 0..p.tracks.len() {
+        for i in 0..p.tracks[t].clips.len() {
+            let c = p.tracks[t].clips[i]
+            if ignore.contains(c.id) { continue }
+            v.push(c.start)
+            v.push(c.end())
+        }
+    }
+    for m in 0..p.markers.len() { v.push(p.markers[m].f) }
+    v.sort()
+    v.dedup()
+    v
+}
+
+// ---------------------------------------------------------------- undo
+
+/// Undo history: snapshots of the whole project (the project is small).
+pub struct History {
+    pub undo: Vec<Project>
+    pub redo: Vec<Project>
+}
+
+/// Empty history.
+pub fn history_new() -> History { History { undo: [], redo: [] } }
+
+/// Remember `snapshot` as the state before an edit. Clears redo; keeps the last 80.
+pub fn History.push(mut h: History, move snapshot: Project) {
+    h.undo.push(snapshot)
+    h.redo.clear()
+    if h.undo.len() > 80 { h.undo.drop_front(1) }
+}
+
+/// Steps back: gives the previous state and remembers `cur` for redo.
+pub fn History.undo_step(mut h: History, move cur: Project) -> Option<Project> {
+    let prev = h.undo.try_pop() ?? { return .None }
+    h.redo.push(cur)
+    .Some(prev)
+}
+
+/// Steps forward again.
+pub fn History.redo_step(mut h: History, move cur: Project) -> Option<Project> {
+    let next = h.redo.try_pop() ?? { return .None }
+    h.undo.push(cur)
+    .Some(next)
+}
+
+/// True when there is something to undo.
+pub fn History.can_undo(h: History) -> bool { h.undo.len() > 0 }
+
+/// True when there is something to redo.
+pub fn History.can_redo(h: History) -> bool { h.redo.len() > 0 }
+
+/// A stretch of the timeline, in frames (`a` inclusive, `b` exclusive).
+@derive(Eq, Show, Copy, std.Json)
+pub struct Span {
+    pub a: i64
+    pub b: i64
+}

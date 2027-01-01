@@ -1,0 +1,110 @@
+/// Ready-made looks: title styles, colour filters and effects.
+namespace snip
+
+/// A named set of parameter values applied together.
+pub struct Look {
+    pub name: str
+    pub values: Vec<(u64, f64)>
+}
+
+/// A named title style.
+pub struct TitlePreset {
+    pub name: str
+    pub style: TextStyle
+}
+
+priv fn white() -> Rgba { Rgba { r: 255, g: 255, b: 255, a: 255 } }
+priv fn black() -> Rgba { Rgba { r: 0, g: 0, b: 0, a: 255 } }
+
+/// The twelve title presets.
+pub fn title_presets() -> Vec<TitlePreset> {
+    [
+        TitlePreset { name: "Plain", style: TextStyle { text: "Plain title", ..text_default() } },
+        TitlePreset { name: "Outline", style: TextStyle { text: "Outline", stroke: 7.0, ..text_default() } },
+        TitlePreset { name: "Headline", style: TextStyle { text: "HEADLINE", font: "Anton", bold: false, size: 150.0, spacing: 2.0, shadow: 14.0, ..text_default() } },
+        TitlePreset { name: "Shorts", style: TextStyle { text: "WATCH THIS", font: "Anton", bold: false, size: 130.0, color: Rgba { r: 255, g: 222, b: 40, a: 255 }, stroke: 10.0, shadow: 6.0, ..text_default() } },
+        TitlePreset { name: "Sunset", style: TextStyle { text: "Sunset", size: 130.0, color: Rgba { r: 255, g: 214, b: 92, a: 255 }, gradient: .Some(Rgba { r: 255, g: 84, b: 112, a: 255 }), shadow: 10.0, ..text_default() } },
+        TitlePreset { name: "Ice", style: TextStyle { text: "Ice cold", size: 120.0, color: white(), gradient: .Some(Rgba { r: 88, g: 176, b: 255, a: 255 }), stroke: 4.0, stroke_color: Rgba { r: 14, g: 42, b: 92, a: 255 }, ..text_default() } },
+        TitlePreset { name: "Neon", style: TextStyle { text: "Neon", size: 130.0, color: Rgba { r: 255, g: 236, b: 252, a: 255 }, shadow: 26.0, shadow_dist: 0.0, shadow_color: Rgba { r: 255, g: 40, b: 190, a: 255 }, stroke: 2.0, stroke_color: Rgba { r: 255, g: 92, b: 214, a: 255 }, ..text_default() } },
+        TitlePreset { name: "Script", style: TextStyle { text: "Hand script", font: "Pacifico", bold: false, size: 120.0, shadow: 8.0, ..text_default() } },
+        TitlePreset { name: "Label", style: TextStyle { text: "Label", size: 72.0, color: black(), bg: .Some(white()), ..text_default() } },
+        TitlePreset { name: "Lower third", style: TextStyle { text: "Name Surname\nWhat they do", size: 54.0, align: Align.Left, bg: .Some(Rgba { r: 18, g: 20, b: 26, a: 215 }), bg_round: 6.0, bg_pad: 30.0, ..text_default() } },
+        TitlePreset { name: "Caption", style: TextStyle { text: "Caption text", size: 56.0, stroke: 5.0, caption: true, ..text_default() } },
+        TitlePreset { name: "Caption box", style: TextStyle { text: "Caption text", size: 50.0, bg: .Some(Rgba { r: 0, g: 0, b: 0, a: 170 }), bg_round: 10.0, bg_pad: 16.0, caption: true, bold: false, ..text_default() } },
+    ]
+}
+
+/// Finds a title preset by name (case-insensitive).
+pub fn title_preset(name: str) -> Option<TextStyle> {
+    let k = std.text.ascii_lower_str(name)
+    let all = title_presets()
+    for i in 0..all.len() {
+        if std.text.ascii_lower_str(all[i].name) == k { return .Some(all[i].style.clone()) }
+    }
+    .None
+}
+
+/// Colour filters. The first one, "None", clears the others.
+pub fn filters() -> Vec<Look> {
+    [
+        Look { name: "None", values: [] },
+        Look { name: "Teal & orange", values: [(P_SHADOW_HUE, 195.0), (P_SHADOW_AMT, 55.0), (P_HIGH_HUE, 32.0), (P_HIGH_AMT, 50.0), (P_CONTRAST, 18.0), (P_SATURATION, 8.0)] },
+        Look { name: "Cinema", values: [(P_CONTRAST, 28.0), (P_SATURATION, -14.0), (P_SHADOW_HUE, 215.0), (P_SHADOW_AMT, 35.0), (P_HIGHLIGHTS, -18.0), (P_VIGNETTE, 28.0)] },
+        Look { name: "Golden hour", values: [(P_TEMP, 42.0), (P_EXPOSURE, 6.0), (P_HIGH_HUE, 42.0), (P_HIGH_AMT, 45.0), (P_VIBRANCE, 22.0), (P_SHADOWS, 12.0)] },
+        Look { name: "Fresh", values: [(P_EXPOSURE, 9.0), (P_SHADOWS, 24.0), (P_VIBRANCE, 32.0), (P_TEMP, -6.0), (P_CONTRAST, 8.0)] },
+        Look { name: "Vivid", values: [(P_SATURATION, 34.0), (P_CONTRAST, 24.0), (P_VIBRANCE, 18.0)] },
+        Look { name: "Faded film", values: [(P_FADE, 62.0), (P_SATURATION, -18.0), (P_SHADOW_HUE, 168.0), (P_SHADOW_AMT, 24.0), (P_GRAIN, 24.0), (P_TEMP, 10.0)] },
+        Look { name: "Retro 70s", values: [(P_TEMP, 46.0), (P_TINT, 12.0), (P_FADE, 46.0), (P_SATURATION, -6.0), (P_VIGNETTE, 34.0), (P_GRAIN, 34.0)] },
+        Look { name: "Night blue", values: [(P_TEMP, -44.0), (P_EXPOSURE, -22.0), (P_SHADOW_HUE, 228.0), (P_SHADOW_AMT, 50.0), (P_CONTRAST, 16.0)] },
+        Look { name: "Cold steel", values: [(P_TEMP, -28.0), (P_SATURATION, -32.0), (P_CONTRAST, 30.0), (P_SHARPEN, 22.0)] },
+        Look { name: "Pastel", values: [(P_CONTRAST, -24.0), (P_EXPOSURE, 12.0), (P_SATURATION, -12.0), (P_FADE, 24.0), (P_TINT, 14.0)] },
+        Look { name: "Noir", values: [(P_SATURATION, -100.0), (P_CONTRAST, 52.0), (P_VIGNETTE, 42.0), (P_GRAIN, 22.0)] },
+        Look { name: "Silver", values: [(P_SATURATION, -100.0), (P_CONTRAST, 8.0), (P_HIGHLIGHTS, 16.0), (P_FADE, 18.0)] },
+        Look { name: "Sepia", values: [(P_SATURATION, -100.0), (P_SHADOW_HUE, 32.0), (P_SHADOW_AMT, 46.0), (P_HIGH_HUE, 42.0), (P_HIGH_AMT, 72.0), (P_FADE, 18.0)] },
+        Look { name: "Forest", values: [(P_SHADOW_HUE, 142.0), (P_SHADOW_AMT, 46.0), (P_TEMP, 8.0), (P_SATURATION, -8.0), (P_CONTRAST, 14.0)] },
+        Look { name: "Rose", values: [(P_TINT, 34.0), (P_HIGH_HUE, 338.0), (P_HIGH_AMT, 46.0), (P_EXPOSURE, 6.0), (P_FADE, 14.0)] },
+        Look { name: "Cyberpunk", values: [(P_SHADOW_HUE, 262.0), (P_SHADOW_AMT, 78.0), (P_HIGH_HUE, 318.0), (P_HIGH_AMT, 54.0), (P_CONTRAST, 30.0), (P_SATURATION, 22.0), (P_GLOW, 30.0)] },
+        Look { name: "Dreamy", values: [(P_GLOW, 62.0), (P_EXPOSURE, 5.0), (P_CONTRAST, -14.0), (P_TINT, 8.0)] },
+    ]
+}
+
+/// Parameters a filter may touch, cleared before another one is applied.
+pub fn filter_params() -> Vec<u64> {
+    [P_EXPOSURE, P_CONTRAST, P_HIGHLIGHTS, P_SHADOWS, P_WHITES, P_BLACKS, P_FADE, P_TEMP, P_TINT, P_SATURATION, P_VIBRANCE, P_HUE, P_SHADOW_HUE, P_SHADOW_AMT, P_HIGH_HUE, P_HIGH_AMT, P_VIGNETTE, P_GRAIN, P_GLOW, P_SHARPEN]
+}
+
+/// One-click effects.
+pub fn effects() -> Vec<Look> {
+    [
+        Look { name: "Blur", values: [(P_BLUR, 35.0)] },
+        Look { name: "Glow", values: [(P_GLOW, 70.0)] },
+        Look { name: "Sharpen", values: [(P_SHARPEN, 55.0)] },
+        Look { name: "Vignette", values: [(P_VIGNETTE, 70.0)] },
+        Look { name: "Film grain", values: [(P_GRAIN, 60.0)] },
+        Look { name: "VHS tape", values: [(P_VHS, 75.0), (P_SATURATION, -10.0)] },
+        Look { name: "Glitch", values: [(P_GLITCH, 65.0), (P_RGB_SPLIT, 12.0)] },
+        Look { name: "RGB split", values: [(P_RGB_SPLIT, 45.0)] },
+        Look { name: "Mosaic", values: [(P_PIXELATE, 50.0)] },
+        Look { name: "Shake", values: [(P_SHAKE, 65.0)] },
+        Look { name: "Zoom pulse", values: [(P_PULSE, 65.0)] },
+        Look { name: "Strobe", values: [(P_STROBE, 75.0)] },
+        Look { name: "Wave", values: [(P_WAVE, 50.0)] },
+        Look { name: "Fisheye", values: [(P_FISHEYE, 70.0)] },
+        Look { name: "Mirror", values: [(P_MIRROR, 40.0)] },
+        Look { name: "Mirror x4", values: [(P_MIRROR, 100.0)] },
+        Look { name: "Kaleidoscope", values: [(P_KALEIDO, 45.0)] },
+        Look { name: "Poster", values: [(P_POSTERIZE, 72.0), (P_CONTRAST, 20.0)] },
+        Look { name: "Sketch", values: [(P_SKETCH, 100.0)] },
+        Look { name: "Halftone", values: [(P_HALFTONE, 70.0)] },
+        Look { name: "Negative", values: [(P_INVERT, 100.0)] },
+    ]
+}
+
+/// Finds a filter or effect by name (case-insensitive).
+pub fn find_look(list: Vec<Look>, name: str) -> Option<Look> {
+    let k = std.text.ascii_lower_str(name)
+    for i in 0..list.len() {
+        if std.text.ascii_lower_str(list[i].name) == k { return .Some(Look { name: list[i].name.clone(), values: list[i].values.clone() }) }
+    }
+    .None
+}

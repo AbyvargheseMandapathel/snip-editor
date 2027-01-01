@@ -1,0 +1,78 @@
+namespace snip
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+
+test "param table ids match their constants" {
+    let t = param_table()
+    assert t.len() == NP
+    assert t[P_SCALE].name == "Scale"
+    assert t[P_SCALE].def == 100.0
+    assert t[P_PAN].id == P_PAN
+    assert t[P_VOLUME].max == 300.0
+}
+
+test "keys interpolate with easing" {
+    let p = props_default()
+    p.set_key(P_POS_X, 0, 0.0)
+    p.set_key(P_POS_X, 10, 100.0)
+    assert near(p.at(P_POS_X, 0.0), 0.0, 1e-9)
+    assert near(p.at(P_POS_X, 5.0), 50.0, 1e-9)
+    assert near(p.at(P_POS_X, 99.0), 100.0, 1e-9)
+    assert near(p.at(P_ROT, 3.0), 0.0, 1e-9)
+}
+
+test "every easing starts at zero and ends at one" {
+    let all = ease_all()
+    for i in 0..all.len() {
+        let e = all[i]
+        assert near(e.apply(0.0), 0.0, 1e-3)
+        if e != Ease.Hold { assert near(e.apply(1.0), 1.0, 1e-3) }
+    }
+}
+
+test "set writes a key only when animated" {
+    let p = props_default()
+    p.set(P_BLUR, 4, 12.0)
+    assert p.get(P_BLUR) == 12.0
+    assert !p.keyed(P_BLUR)
+    p.set_key(P_BLUR, 0, 1.0)
+    p.set(P_BLUR, 8, 9.0)
+    assert p.key_at(P_BLUR, 8) is .Some(_)
+}
+
+test "removing the last key keeps its value" {
+    let p = props_default()
+    p.set_key(P_OPACITY, 3, 40.0)
+    p.remove_key(P_OPACITY, 3)
+    assert !p.keyed(P_OPACITY)
+    assert p.get(P_OPACITY) == 40.0
+}
+
+test "keys move together and replace" {
+    let p = props_default()
+    p.set_key(P_POS_X, 0, 0.0)
+    p.set_key(P_POS_X, 10, 50.0)
+    p.set_key(P_POS_X, 20, 20.0)
+    p.set_key(P_ROT, 10, 5.0)
+    p.move_keys([(P_POS_X, 10), (P_ROT, 10)], 10, 1.0)
+    let i = p.key_at(P_POS_X, 20)
+    assert i is .Some(_)
+    assert p.key_at(P_POS_X, 10) is .None
+    assert near(p.at(P_POS_X, 20.0), 51.0, 1e-9)
+    assert p.key_at(P_ROT, 20) is .Some(_)
+}
+
+test "scale and shift keys" {
+    let p = props_default()
+    p.set_key(P_SCALE, 10, 1.0)
+    p.set_key(P_SCALE, 20, 2.0)
+    p.scale_keys(2.0)
+    assert p.key_at(P_SCALE, 40) is .Some(_)
+    p.shift_keys(-5)
+    assert p.key_at(P_SCALE, 35) is .Some(_)
+}
+
+test "ease names parse" {
+    assert ease_parse("Ease in") is .Some(Ease.In)
+    assert ease_parse("nope") is .None
+}

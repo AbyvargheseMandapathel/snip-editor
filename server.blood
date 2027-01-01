@@ -1,0 +1,71 @@
+/// `snip --mcp`: the process an AI app starts. It speaks MCP over standard input and output
+/// (protocol 2026-07-28 and the older 2025 versions, negotiated by `pkg/mcp`) and edits a
+/// project held right here, so it needs no window. Tool calls run one after another, in the
+/// order asked.
+namespace snip
+
+/// The build's version.
+pub const VERSION: str = "0.2.1"
+
+/// What the AI is told when it connects.
+pub const GUIDE: str = "Snip is a video editor. Times are seconds. Start with get_project. Import files by full path (video and sound files need their duration passed in info), place them with add_clip, and use edit_batch for several edits so they become one undo step. Video tracks later in the list cover earlier ones. Do not overwrite files or discard unsaved work without asking the person."
+
+priv fn annotations(def: ToolDef) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(def.title.clone()),
+        read_only_hint: .Some(def.kind == ToolKind.Read),
+        destructive_hint: .Some(def.name == "project_file"),
+        idempotent_hint: .Some(def.kind == ToolKind.Read),
+        open_world_hint: .Some(false),
+    }
+}
+
+/// The tools as an MCP catalog.
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let defs = tool_defs()
+    let tools: Vec<mcp.Tool> = []
+    for i in 0..defs.len() {
+        let schema = mcp.Schema.parse(defs[i].schema)?
+        let t = mcp.Tool.new(defs[i].name.clone(), defs[i].about.clone(), move schema)
+        tools.push(t.with_title(defs[i].title.clone()).with_annotations(annotations(defs[i].clone())))
+    }
+    mcp.Catalog.new(tools: tools)?
+}
+
+/// A new MCP session for this editor.
+pub fn build_session() -> mcp.Session fails { mcp.Error } {
+    let catalog = build_catalog()?
+    let config = mcp.Session.Config.new("snip".clone(), VERSION.clone())
+    config.instructions = .Some(GUIDE.clone())
+    mcp.Session.new(config, move catalog)?
+}
+
+/// Runs the server until the AI app closes the pipe. Returns the process exit code.
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    try {
+        let session = build_session()?
+        let runner = mcp.stdio.Runner.new()
+        let engine = engine_new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let live = if live_up() { live_call(call.name, call.arguments_raw) } else { Option<ToolOut>.None }
+                    let out = live ?? call_tool(mut engine, call.name, call.arguments_raw)
+                    let result = if out.ok { mcp.Tool.Result.text(out.text.clone()) } else { mcp.Tool.Result.error(out.text.clone()) }
+                    let _ = session.reply_tool(call.id, move result)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("snip: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("snip: $message")
+            1
+        }
+    }
+}

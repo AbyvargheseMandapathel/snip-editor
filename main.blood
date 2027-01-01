@@ -1,0 +1,19 @@
+/// Snip, a video editor with AI control over MCP, written in Blood.
+namespace snip
+
+/// Text for `--help`.
+pub const HELP: str = "usage: snip            open the editor
+       snip --mcp\n       snip --version\n\n  --mcp       serve the editor over MCP on standard input and output\n  --version   print the version\n  --help      show this help\n\nAdd it to Claude Code with:\n  claude mcp add --scope user snip -- /path/to/snip --mcp\n"
+
+/// Entry point.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--mcp" { return serve() }
+    if args.len() == 0 { return provide { ui.WindowHost } { run_window() } }
+    if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("snip $VERSION\n")) catch { std.sys.IoError { .. } => () }
+        return 0
+    }
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(HELP)) catch { std.sys.IoError { .. } => () }
+    if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") { 0 } else { 2 }
+}

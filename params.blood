@@ -1,0 +1,143 @@
+/// Every number on a clip that can be edited and key-framed: its id, group, label, range,
+/// default and unit. Ids are stable table indexes; `P_*` constants name them.
+namespace snip
+
+/// The panel a parameter is shown in.
+@derive(Eq, Show, Copy, std.Json)
+pub enum Group { Transform, Crop, Light, Color, Tone, Effect, Motion, Key, Mask, Audio }
+
+/// One editable parameter.
+pub struct ParamInfo {
+    pub id: u64
+    /// Short name, such as `PosX`.
+    pub key: str
+    pub group: Group
+    pub name: str
+    pub min: f64
+    pub max: f64
+    pub def: f64
+    pub unit: str
+}
+
+pub const P_POS_X: u64 = 0
+pub const P_POS_Y: u64 = 1
+pub const P_SCALE: u64 = 2
+pub const P_ROT: u64 = 3
+pub const P_OPACITY: u64 = 4
+pub const P_CROP_L: u64 = 5
+pub const P_CROP_R: u64 = 6
+pub const P_CROP_T: u64 = 7
+pub const P_CROP_B: u64 = 8
+pub const P_EXPOSURE: u64 = 9
+pub const P_CONTRAST: u64 = 10
+pub const P_HIGHLIGHTS: u64 = 11
+pub const P_SHADOWS: u64 = 12
+pub const P_WHITES: u64 = 13
+pub const P_BLACKS: u64 = 14
+pub const P_FADE: u64 = 15
+pub const P_TEMP: u64 = 16
+pub const P_TINT: u64 = 17
+pub const P_SATURATION: u64 = 18
+pub const P_VIBRANCE: u64 = 19
+pub const P_HUE: u64 = 20
+pub const P_LUT_AMT: u64 = 21
+pub const P_SHADOW_HUE: u64 = 22
+pub const P_SHADOW_AMT: u64 = 23
+pub const P_HIGH_HUE: u64 = 24
+pub const P_HIGH_AMT: u64 = 25
+pub const P_SHARPEN: u64 = 26
+pub const P_BLUR: u64 = 27
+pub const P_GLOW: u64 = 28
+pub const P_VIGNETTE: u64 = 29
+pub const P_GRAIN: u64 = 30
+pub const P_PIXELATE: u64 = 31
+pub const P_RGB_SPLIT: u64 = 32
+pub const P_GLITCH: u64 = 33
+pub const P_VHS: u64 = 34
+pub const P_WAVE: u64 = 35
+pub const P_FISHEYE: u64 = 36
+pub const P_MIRROR: u64 = 37
+pub const P_KALEIDO: u64 = 38
+pub const P_POSTERIZE: u64 = 39
+pub const P_SKETCH: u64 = 40
+pub const P_HALFTONE: u64 = 41
+pub const P_INVERT: u64 = 42
+pub const P_SHAKE: u64 = 43
+pub const P_PULSE: u64 = 44
+pub const P_STROBE: u64 = 45
+pub const P_KEY_SIM: u64 = 46
+pub const P_KEY_SMOOTH: u64 = 47
+pub const P_KEY_SPILL: u64 = 48
+pub const P_MASK_X: u64 = 49
+pub const P_MASK_Y: u64 = 50
+pub const P_MASK_W: u64 = 51
+pub const P_MASK_H: u64 = 52
+pub const P_MASK_ROT: u64 = 53
+pub const P_MASK_FEATHER: u64 = 54
+pub const P_VOLUME: u64 = 55
+pub const P_PAN: u64 = 56
+
+pub const NP: u64 = 57
+
+/// The whole parameter table, in id order.
+pub fn param_table() -> Vec<ParamInfo> {
+    let t: Vec<ParamInfo> = []
+    t.push(ParamInfo { id: 0, key: "PosX", group: Group.Transform, name: "Position X", min: -150.0, max: 150.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 1, key: "PosY", group: Group.Transform, name: "Position Y", min: -150.0, max: 150.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 2, key: "Scale", group: Group.Transform, name: "Scale", min: 0.0, max: 500.0, def: 100.0, unit: "%" })
+    t.push(ParamInfo { id: 3, key: "Rot", group: Group.Transform, name: "Rotation", min: -360.0, max: 360.0, def: 0.0, unit: "°" })
+    t.push(ParamInfo { id: 4, key: "Opacity", group: Group.Transform, name: "Opacity", min: 0.0, max: 100.0, def: 100.0, unit: "%" })
+    t.push(ParamInfo { id: 5, key: "CropL", group: Group.Crop, name: "Left", min: 0.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 6, key: "CropR", group: Group.Crop, name: "Right", min: 0.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 7, key: "CropT", group: Group.Crop, name: "Top", min: 0.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 8, key: "CropB", group: Group.Crop, name: "Bottom", min: 0.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 9, key: "Exposure", group: Group.Light, name: "Exposure", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 10, key: "Contrast", group: Group.Light, name: "Contrast", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 11, key: "Highlights", group: Group.Light, name: "Highlights", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 12, key: "Shadows", group: Group.Light, name: "Shadows", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 13, key: "Whites", group: Group.Light, name: "Whites", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 14, key: "Blacks", group: Group.Light, name: "Blacks", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 15, key: "Fade", group: Group.Light, name: "Fade", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 16, key: "Temp", group: Group.Color, name: "Temperature", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 17, key: "Tint", group: Group.Color, name: "Tint", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 18, key: "Saturation", group: Group.Color, name: "Saturation", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 19, key: "Vibrance", group: Group.Color, name: "Vibrance", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 20, key: "Hue", group: Group.Color, name: "Hue shift", min: -180.0, max: 180.0, def: 0.0, unit: "°" })
+    t.push(ParamInfo { id: 21, key: "LutAmt", group: Group.Color, name: "LUT strength", min: 0.0, max: 100.0, def: 100.0, unit: "%" })
+    t.push(ParamInfo { id: 22, key: "ShadowHue", group: Group.Tone, name: "Shadow hue", min: 0.0, max: 360.0, def: 200.0, unit: "°" })
+    t.push(ParamInfo { id: 23, key: "ShadowAmt", group: Group.Tone, name: "Shadow tint", min: 0.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 24, key: "HighHue", group: Group.Tone, name: "Highlight hue", min: 0.0, max: 360.0, def: 40.0, unit: "°" })
+    t.push(ParamInfo { id: 25, key: "HighAmt", group: Group.Tone, name: "Highlight tint", min: 0.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 26, key: "Sharpen", group: Group.Effect, name: "Sharpen", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 27, key: "Blur", group: Group.Effect, name: "Blur", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 28, key: "Glow", group: Group.Effect, name: "Glow", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 29, key: "Vignette", group: Group.Effect, name: "Vignette", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 30, key: "Grain", group: Group.Effect, name: "Film grain", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 31, key: "Pixelate", group: Group.Effect, name: "Mosaic", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 32, key: "RgbSplit", group: Group.Effect, name: "RGB split", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 33, key: "Glitch", group: Group.Effect, name: "Glitch", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 34, key: "Vhs", group: Group.Effect, name: "VHS", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 35, key: "Wave", group: Group.Effect, name: "Wave", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 36, key: "Fisheye", group: Group.Effect, name: "Fisheye", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 37, key: "Mirror", group: Group.Effect, name: "Mirror", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 38, key: "Kaleido", group: Group.Effect, name: "Kaleidoscope", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 39, key: "Posterize", group: Group.Effect, name: "Posterize", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 40, key: "Sketch", group: Group.Effect, name: "Sketch", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 41, key: "Halftone", group: Group.Effect, name: "Halftone", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 42, key: "Invert", group: Group.Effect, name: "Invert", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 43, key: "Shake", group: Group.Motion, name: "Camera shake", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 44, key: "Pulse", group: Group.Motion, name: "Zoom pulse", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 45, key: "Strobe", group: Group.Motion, name: "Strobe", min: 0.0, max: 100.0, def: 0.0, unit: "" })
+    t.push(ParamInfo { id: 46, key: "KeySim", group: Group.Key, name: "Similarity", min: 0.0, max: 100.0, def: 35.0, unit: "" })
+    t.push(ParamInfo { id: 47, key: "KeySmooth", group: Group.Key, name: "Softness", min: 0.0, max: 100.0, def: 15.0, unit: "" })
+    t.push(ParamInfo { id: 48, key: "KeySpill", group: Group.Key, name: "Spill removal", min: 0.0, max: 100.0, def: 50.0, unit: "" })
+    t.push(ParamInfo { id: 49, key: "MaskX", group: Group.Mask, name: "Mask X", min: -100.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 50, key: "MaskY", group: Group.Mask, name: "Mask Y", min: -100.0, max: 100.0, def: 0.0, unit: "%" })
+    t.push(ParamInfo { id: 51, key: "MaskW", group: Group.Mask, name: "Width", min: 0.0, max: 200.0, def: 60.0, unit: "%" })
+    t.push(ParamInfo { id: 52, key: "MaskH", group: Group.Mask, name: "Height", min: 0.0, max: 200.0, def: 60.0, unit: "%" })
+    t.push(ParamInfo { id: 53, key: "MaskRot", group: Group.Mask, name: "Mask rotation", min: -180.0, max: 180.0, def: 0.0, unit: "°" })
+    t.push(ParamInfo { id: 54, key: "MaskFeather", group: Group.Mask, name: "Feather", min: 0.0, max: 100.0, def: 5.0, unit: "" })
+    t.push(ParamInfo { id: 55, key: "Volume", group: Group.Audio, name: "Volume", min: 0.0, max: 300.0, def: 100.0, unit: "%" })
+    t.push(ParamInfo { id: 56, key: "Pan", group: Group.Audio, name: "Pan", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    t
+}

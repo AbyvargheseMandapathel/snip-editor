@@ -1,0 +1,400 @@
+/// The tools that need ffmpeg: export (in the background), single-frame preview, silence removal,
+/// beat marking, scene detection and reversing.
+namespace snip
+
+/// A running or finished export.
+pub struct Job {
+    pub pid: u64
+    pub out: str
+    pub progress: str
+    pub log: str
+    pub dur: f64
+    pub cancelled: bool
+    pub notes: Vec<str>
+}
+
+priv fn temp_dir() -> str needs { std.sys.Env } {
+    (std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMPDIR") ?? ".").replace("\\", "/")
+}
+
+priv fn q(a: str) -> str { "\"${a.replace("\"", "\\\"")}\"" }
+
+/// Starts ffmpeg in the background (hidden, with its error text in `log`) and answers its process id.
+priv fn launch(args: Vec<str>, log: str) -> Option<u64> needs { std.sys.Process } {
+    let parts: Vec<str> = []
+    for i in 0..args.len() { parts.push(q(args[i])) }
+    let joined = std.text.join(parts, " ").replace("'", "''")
+    let ps = "(Start-Process -FilePath 'ffmpeg' -ArgumentList '${joined}' -WindowStyle Hidden -RedirectStandardError '${log.replace("'", "''")}' -PassThru).Id"
+    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps])
+    if r.code != 0 { return .None }
+    .Some(std.text.parse_u64(r.out.trim()) catch { _ => return .None })
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", "if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { '1' } else { '0' }"])
+    r.out.trim() == "1"
+}
+
+priv fn ext_lower(path: str) -> str {
+    let dot = path.rfind(".") catch { std.NotFound => return "" }
+    std.text.ascii_lower_str(tail_from(path, dot + 1))
+}
+
+priv fn export_range(p: Project, a: std.json.Value) -> (f64, f64) fails { Fail } {
+    let total = p.secs(p.len())
+    let w0 = 0.0
+    let w1 = total
+    if p.range is .Some(r) {
+        w0 = p.secs(r.a)
+        w1 = p.secs(r.b)
+    }
+    if jf(a, "start") is .Some(s) { w0 = s }
+    if jf(a, "end") is .Some(s) { w1 = s }
+    if w1 <= w0 { fail no("Nothing to export: the range is empty or the timeline has no clips") }
+    (w0, w1)
+}
+
+/// Starts an export in the background.
+pub fn t_export(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail } {
+    if e.job is .Some(j) {
+        if alive(j.pid) { fail no("An export is already running. Use get_status, or cancel_export first.") }
+    }
+    if !ffmpeg_ready() { fail no("ffmpeg could not be started. Install ffmpeg and make sure it is on PATH.") }
+    let out = js(a, "output") ?? { fail no("\"output\" is needed: the full path of the file to write") }
+    let ext = ext_lower(out)
+    let range = export_range(e.p, a)?
+    let audio_only = ext == "mp3" || ext == "wav" || ext == "m4a" || ext == "flac" || ext == "ogg" || ext == "aac"
+    let mode: u8 = if audio_only { 1 } else if ext == "gif" { 2 } else { 0 }
+    let ow = (jf(a, "width") ?? 0.0).to_u32()
+    let g = build_graph(e.p, range.0, range.1, mode, ow, out.clone())
+    if audio_only && !g.has_audio { fail no("There is no sound on the timeline to export") }
+    let script_path = "${out}.graph.txt"
+    let prog = "${out}.progress.txt"
+    let log = "${out}.log.txt"
+    std.sys.Fs.write_atomic(script_path, g.script) catch { std.sys.IoError { .. } => fail no("Could not write next to \"$out\"") }
+    std.sys.Fs.write_atomic(prog, "") catch { std.sys.IoError { .. } => fail no("Could not write next to \"$out\"") }
+    let q_ = jget(a, "quality")
+    let quality = js(a, "quality") ?? "high"
+    let crf = match quality {
+        "low" => "30"
+        "medium" => "24"
+        _ => "18"
+    }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", prog.clone()]
+    for i in 0..g.inputs.len() { args.push(g.inputs[i].clone()) }
+    args.push("-/filter_complex")
+    args.push(script_path)
+    if !audio_only {
+        args.push("-map")
+        args.push("[vout]")
+    }
+    if g.has_audio {
+        args.push("-map")
+        args.push("[aout]")
+    }
+    if audio_only {
+        if ext == "mp3" { add_all(mut args, ["-c:a", "libmp3lame", "-b:a", "192k"]) }
+        if ext == "m4a" || ext == "aac" { add_all(mut args, ["-c:a", "aac", "-b:a", "192k"]) }
+        if ext == "flac" { add_all(mut args, ["-c:a", "flac"]) }
+        if ext == "ogg" { add_all(mut args, ["-c:a", "libvorbis", "-q:a", "5"]) }
+        if ext == "wav" { add_all(mut args, ["-c:a", "pcm_s16le"]) }
+    } else if ext == "webm" {
+        add_all(mut args, ["-c:v", "libvpx-vp9", "-crf", crf.clone(), "-b:v", "0", "-c:a", "libopus"])
+    } else if ext == "gif" {
+        add_all(mut args, ["-loop", "0"])
+    } else {
+        add_all(mut args, ["-c:v", "libx264", "-preset", "medium", "-crf", crf.clone(), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
+    }
+    args.push(out.clone())
+    let pid = launch(args, log.clone()) ?? { fail no("Could not start ffmpeg") }
+    e.job = .Some(Job { pid, out: out.clone(), progress: prog, log, dur: range.1 - range.0, cancelled: false, notes: g.notes.clone() })
+    let _q = q_
+    jobj([("started", "true"), ("output", jq(out)), ("seconds", jn(range.1 - range.0)), ("notes", name_list(g.notes))])
+}
+
+priv fn progress_of(path: str, dur: f64) -> (f64, bool) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return (0.0, false)
+        std.Malformed { .. } => return (0.0, false)
+    }
+    let lines = text.lines()
+    let done = false
+    let secs = 0.0
+    for i in 0..lines.len() {
+        if lines[i].starts_with("out_time_us=") {
+            let v = std.num.parse_f64(lines[i].strip_prefix("out_time_us=") ?? "0") ?? 0.0
+            if v > 0.0 { secs = v / 1000000.0 }
+        }
+        if lines[i] == "progress=end" { done = true }
+    }
+    (std.f64.clamp(secs / std.f64.max(dur, 0.001), 0.0, 1.0), done)
+}
+
+/// Progress of the last export.
+pub fn t_get_status(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let ff = ffmpeg_ready()
+    let base: Vec<(str, str)> = [("ffmpeg", if ff { "true" } else { "false" })]
+    let j = match e.job {
+        .Some(j) => j
+        .None => {
+            base.push(("state", jq("idle")))
+            return jobj(base)
+        }
+    }
+    let pr = progress_of(j.progress, j.dur)
+    let running = alive(j.pid)
+    let state = if running { "running" } else if j.cancelled { "cancelled" } else if pr.1 { "done" } else { "failed" }
+    base.push(("state", jq(state)))
+    base.push(("progress", jn(if pr.1 { 1.0 } else { pr.0 })))
+    base.push(("output", jq(j.out.clone())))
+    if state == "failed" {
+        let t = std.sys.Fs.read_text(j.log) catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed { .. } => ""
+        }
+        base.push(("error", jq(if t.trim().is_empty() { "ffmpeg stopped without finishing" } else { t.trim() })))
+    }
+    let _a = a
+    jobj(base)
+}
+
+/// Stops the running export.
+pub fn t_cancel_export(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Process } fails { Fail } {
+    let _a = a
+    let j = e.job.clone() ?? { fail no("There is no export to cancel") }
+    if !alive(j.pid) { fail no("The export is not running") }
+    let r = run_prog("taskkill", ["/PID", "${j.pid}", "/T", "/F"])
+    e.job = .Some(Job { cancelled: true, ..j })
+    jobj([("cancelled", if r.code == 0 { "true" } else { "false" })])
+}
+
+/// Writes one picture of the timeline to a PNG.
+pub fn t_preview_frame(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail } {
+    if !ffmpeg_ready() { fail no("ffmpeg could not be started. Install ffmpeg and make sure it is on PATH.") }
+    let t = jf(a, "time") ?? e.head
+    let fps = e.p.fps()
+    let w = (jf(a, "width") ?? 960.0).to_u32()
+    let g = build_graph(e.p, t, t + 3.0 / fps, 3, w, "${temp_dir()}/snip_preview")
+    let out = js(a, "output") ?? "${temp_dir()}/snip_preview.png"
+    let gp = "${temp_dir()}/snip_preview_graph.txt"
+    std.sys.Fs.write_atomic(gp, g.script) catch { std.sys.IoError { .. } => fail no("Could not write the preview graph") }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error"]
+    for i in 0..g.inputs.len() { args.push(g.inputs[i].clone()) }
+    add_all(mut args, ["-/filter_complex", gp.clone(), "-map", "[vout]", "-frames:v", "1", "-update", "1"])
+    args.push(out.clone())
+    let r = run_prog("ffmpeg", args)
+    if r.code != 0 { fail no("ffmpeg could not draw the frame: ${r.err.trim()}") }
+    e.head = t
+    jobj([("file", jq(out)), ("time", jn(t)), ("width", "$w"), ("notes", name_list(g.notes))])
+}
+
+priv fn media_of(p: Project, c: Clip) -> Media fails { Fail } {
+    let id = c.media() ?? { fail no("\"${c.name}\" is not a file clip") }
+    let mi = p.media_ix(id) ?? { fail no("The file of \"${c.name}\" is missing") }
+    p.media[mi].clone()
+}
+
+priv fn clip_src_range(c: Clip, fps: f64) -> (f64, f64) {
+    (c.in_s, c.in_s + c.src_len(fps))
+}
+
+/// Cuts out the quiet parts of a clip and closes the gaps.
+pub fn t_remove_silence(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Process } fails { Fail } {
+    let id = ji(a, "clip_id") ?? { fail no("\"clip_id\" is needed") }
+    let c = find_clip(e.p, id)?
+    let m = media_of(e.p, c)?
+    if !m.has_audio { fail no("\"${c.name}\" has no sound") }
+    let fps = e.p.fps()
+    let db = jf(a, "threshold_db") ?? -35.0
+    let min = jf(a, "min_silence") ?? 0.4
+    let pad = jf(a, "padding") ?? 0.08
+    let r = clip_src_range(c, fps)
+    let gaps = find_silence(m.edit_path(), r.0, r.1, db, min)
+    if gaps.len() == 0 { return jobj([("removed", "0"), ("seconds_removed", "0")]) }
+    let cur = id
+    let removed: u64 = 0
+    let saved = 0.0
+    let k = gaps.len()
+    while k > 0 {
+        k -= 1
+        let fa = std.num.max(c.frame_of(gaps[k].0 + pad, fps), 0)
+        let fb = c.frame_of(gaps[k].1 - pad, fps)
+        let cs = e.p.clip(cur) ?? { break }
+        let lo = std.num.max(fa, cs.start)
+        let hi = std.num.min(fb, cs.end())
+        if hi - lo < 2 { continue }
+        let mid: u64 = cur
+        if hi < cs.end() { let _r = e.p.split(cur, hi) }
+        if lo > cs.start {
+            mid = e.p.split(cur, lo) ?? cur
+        }
+        e.p.remove([mid], true)
+        saved += e.p.secs(hi - lo)
+        removed += 1
+    }
+    jobj([("removed", "$removed"), ("seconds_removed", jn(saved)), ("clip_id", "$id")])
+}
+
+/// Puts markers on the beats of a clip or file.
+pub fn t_mark_beats(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Process } fails { Fail } {
+    let fps = e.p.fps()
+    let id = ji(a, "clip_id") ?? { fail no("\"clip_id\" is needed") }
+    let c = find_clip(e.p, id)?
+    let m = media_of(e.p, c)?
+    if !m.has_audio { fail no("\"${c.name}\" has no sound") }
+    let sens = jf(a, "sensitivity") ?? 0.5
+    let r = clip_src_range(c, fps)
+    let beats = find_beats(m.edit_path(), r.0, r.1, sens)
+    if jb(a, "replace") ?? false { e.p.markers = [] }
+    let added: u64 = 0
+    let times: Vec<str> = []
+    for i in 0..beats.len() {
+        let f = c.frame_of(beats[i], fps)
+        if f < c.start || f > c.end() { continue }
+        e.p.markers.push(Marker { f, name: "beat" })
+        times.push(jn(e.p.secs(f)))
+        added += 1
+    }
+    e.p.markers.sort_by({ x, y => std.Ord.cmp(x.f, y.f) })
+    jobj([("markers_added", "$added"), ("times", jarr(times))])
+}
+
+/// Finds the cuts inside a video clip.
+pub fn t_detect_scenes(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Process } fails { Fail } {
+    let fps = e.p.fps()
+    let id = ji(a, "clip_id") ?? { fail no("\"clip_id\" is needed") }
+    let c = find_clip(e.p, id)?
+    let m = media_of(e.p, c)?
+    if m.kind != MediaKind.Video { fail no("\"${c.name}\" is not a video") }
+    let r = clip_src_range(c, fps)
+    let cuts = find_scenes(m.edit_path(), r.0, r.1, jf(a, "sensitivity") ?? 0.5)
+    let times: Vec<str> = []
+    let frames: Vec<i64> = []
+    for i in 0..cuts.len() {
+        let f = c.frame_of(cuts[i], fps)
+        if f <= c.start || f >= c.end() { continue }
+        frames.push(f)
+        times.push(jn(e.p.secs(f)))
+    }
+    let mode = js(a, "action") ?? "list"
+    if mode == "markers" {
+        for i in 0..frames.len() { e.p.markers.push(Marker { f: frames[i], name: "scene" }) }
+    }
+    if mode == "split" {
+        let k = frames.len()
+        while k > 0 {
+            k -= 1
+            let mut_id = e.p.locate(id)
+            let target = id
+            let _m = mut_id
+            // split the left-most remaining piece that holds the frame
+            let piece = piece_at(e.p, target, frames[k])
+            if piece is .Some(pid) { let _r = e.p.split(pid, frames[k]) }
+        }
+    }
+    jobj([("scenes", "${times.len() + 1}"), ("cuts", jarr(times)), ("action", jq(mode))])
+}
+
+priv fn piece_at(p: Project, id: u64, f: i64) -> Option<u64> {
+    let loc = p.locate(id) ?? { return .None }
+    let t = p.tracks[loc.0]
+    for i in 0..t.clips.len() {
+        if t.clips[i].start < f && f < t.clips[i].end() && p.tracks[loc.0].clips[i].media() == p.tracks[loc.0].clips[loc.1].media() { return .Some(t.clips[i].id) }
+    }
+    .None
+}
+
+/// Plays a clip backwards by writing a reversed copy next to the original file.
+pub fn t_reverse_clip(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Process } fails { Fail } {
+    let fps = e.p.fps()
+    let id = ji(a, "clip_id") ?? { fail no("\"clip_id\" is needed") }
+    let c = find_clip(e.p, id)?
+    let m = media_of(e.p, c)?
+    if m.kind == MediaKind.Image { fail no("A picture cannot be reversed") }
+    let r = clip_src_range(c, fps)
+    if r.1 - r.0 > 120.0 { fail no("Reversing keeps the whole clip in memory while it works; cut the clip to 2 minutes or less first") }
+    let base = m.path.replace("\\", "/")
+    let dot = base.rfind(".") ?? base.len()
+    let out = "${head_to(base, dot)}.snip-rev-${id}.${if m.kind == MediaKind.Audio { "wav" } else { "mp4" }}"
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-ss", jn(r.0), "-t", jn(r.1 - r.0), "-i", m.path.clone()]
+    if m.kind == MediaKind.Video {
+        add_all(mut args, ["-vf", "reverse", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"])
+    }
+    if m.has_audio {
+        add_all(mut args, ["-af", "areverse"])
+    } else {
+        args.push("-an")
+    }
+    args.push(out.clone())
+    let run = run_prog("ffmpeg", args)
+    if run.code != 0 { fail no("ffmpeg could not reverse the clip: ${run.err.trim()}") }
+    let nid = e.p.id()
+    e.p.media.push(Media { id: nid, path: out.clone(), name: "${m.name} (reversed)", kind: m.kind, dur: r.1 - r.0, w: m.w, h: m.h, fps: m.fps, has_audio: m.has_audio, codec: "", hdr: false, proxy: .None, missing: false })
+    let loc = e.p.locate(id) ?? { fail no("The clip is gone") }
+    e.p.tracks[loc.0].clips[loc.1].src = Src.Media { id: nid }
+    e.p.tracks[loc.0].clips[loc.1].in_s = 0.0
+    jobj([("clip_id", "$id"), ("media_id", "$nid"), ("file", jq(out))])
+}
+
+/// Runs one of the ffmpeg editing tools as a single undo step; a failure changes nothing.
+pub fn media_edit(mut e: Engine, a: std.json.Value, name: str) -> str needs { std.sys.Process } fails { Fail } {
+    let snapshot = e.p.clone()
+    let result: Result<str, Fail> = try {
+        match name {
+            "remove_silence" => t_remove_silence(mut e, a)?
+            "mark_beats" => t_mark_beats(mut e, a)?
+            "detect_scenes" => t_detect_scenes(mut e, a)?
+            _ => t_reverse_clip(mut e, a)?
+        }
+    }
+    match result {
+        .Ok(t) => {
+            e.hist.push(snapshot)
+            e.dirty = true
+            t
+        }
+        .Err(f) => {
+            e.p = snapshot
+            fail no(f.msg.clone())
+        }
+    }
+}
+
+priv fn add_all(mut v: Vec<str>, items: [str]) {
+    for i in 0..items.len() { v.push(items[i].clone()) }
+}
+
+priv fn head_to(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n { b.push_byte(s.byte(i)) }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn tail_from(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in n..s.len() { b.push_byte(s.byte(i)) }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Starts playing the timeline's sound from `from` seconds in the background. Answers the process id.
+pub fn play_start(e: Engine, from: f64) -> Option<u64> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let total = e.p.secs(e.p.len())
+    if from >= total { return .None }
+    let t = temp_dir()
+    let g = build_graph(e.p, from, total, 1, 0, "${t}/snip_play")
+    if !g.has_audio { return .None }
+    let gp = "${t}/snip_play_graph.txt"
+    std.sys.Fs.write_atomic(gp, g.script) catch { std.sys.IoError { .. } => return .None }
+    let ins: Vec<str> = []
+    for i in 0..g.inputs.len() { ins.push(q(g.inputs[i])) }
+    let line = "ffmpeg -y -hide_banner -loglevel error ${std.text.join(ins, " ")} -/filter_complex ${q(gp)} -map [aout] -f wav - | ffplay -nodisp -autoexit -loglevel quiet -i -"
+    let ps = "(Start-Process -FilePath 'cmd' -ArgumentList '/c \"${line.replace("'", "''")}\"' -WindowStyle Hidden -PassThru).Id"
+    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps])
+    if r.code != 0 { return .None }
+    .Some(std.text.parse_u64(r.out.trim()) catch { _ => return .None })
+}
+
+/// Stops sound started by `play_start`.
+pub fn play_stop(pid: u64) needs { std.sys.Process } {
+    let _r = run_prog("taskkill", ["/PID", "${pid}", "/T", "/F"])
+}

@@ -1,0 +1,126 @@
+/// Reading and writing `.snip` project files (plain JSON) and `.srt` subtitles.
+namespace snip
+
+/// The project as JSON text.
+pub fn project_to_json(p: Project) -> str {
+    std.json.format_pretty(std.json.encode(p)) ?? std.json.encode(p)
+}
+
+/// Reads a project from JSON text.
+pub fn project_from_json(text: str) -> Project fails { std.json.Bad } {
+    let p: Project = std.json.decode(text)?
+    for t in 0..p.tracks.len() { p.tracks[t].sort() }
+    p
+}
+
+/// Saves the project next to its final name first, so a crash never leaves half a file.
+pub fn project_save(p: Project, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(project_to_json(p)))?
+}
+
+/// Opens a project file. Media that moved along with the project next to it is found again
+/// by the caller (see `tools.blood`, which checks the files).
+pub fn project_load(path: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    project_from_json(text)?
+}
+
+// ---------------------------------------------------------------- subtitles
+
+/// One subtitle: start and end seconds plus text.
+@derive(Eq, Show)
+pub struct Cue {
+    pub a: f64
+    pub b: f64
+    pub text: str
+}
+
+priv fn srt_time(s: str) -> Option<f64> {
+    let t = s.trim().replace(",", ".")
+    let parts = t.split(" ")
+    if parts.len() == 0 { return .None }
+    let first = parts[0].clone()
+    let acc: f64 = 0.0
+    let fields = first.split(":")
+    for i in 0..fields.len() {
+        let v = std.num.parse_f64(fields[i]) ?? { return .None }
+        acc = acc * 60.0 + v
+    }
+    .Some(acc)
+}
+
+priv fn strip_tags(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let u = s.byte(i)
+        if u == 60 {
+            depth += 1
+        } else if u == 62 && depth > 0 {
+            depth -= 1
+        } else if depth == 0 {
+            out.push_byte(u)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Parses `.srt` text (also accepts `.` decimals and a leading byte-order mark).
+pub fn parse_srt(text: str) -> Vec<Cue> {
+    let s = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u{feff}", "")
+    let lines = s.lines()
+    let out: Vec<Cue> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.contains("-->") {
+            let halves = line.split("-->")
+            if halves.len() == 2 {
+                if srt_time(halves[0]) is .Some(a) {
+                    if srt_time(halves[1]) is .Some(b) {
+                        let txt: Vec<str> = []
+                        i += 1
+                        while i < lines.len() && lines[i].trim().len() > 0 {
+                            txt.push(strip_tags(lines[i].trim()))
+                            i += 1
+                        }
+                        if b > a && txt.len() > 0 { out.push(Cue { a, b, text: std.text.join(txt, "\n") }) }
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn srt_stamp(secs: f64) -> str {
+    let ms = std.f64.round(secs * 1000.0).to_i64()
+    let h = ms / 3600000
+    let m = ms / 60000 % 60
+    let s = ms / 1000 % 60
+    let r = ms % 1000
+    let frac = if r < 10 { "00$r" } else if r < 100 { "0$r" } else { "$r" }
+    "${two(h)}:${two(m)}:${two(s)},$frac"
+}
+
+/// Writes every title clip as an `.srt` file, in time order.
+pub fn write_srt(p: Project) -> str {
+    let items: Vec<(i64, i64, str)> = []
+    for t in 0..p.tracks.len() {
+        for i in 0..p.tracks[t].clips.len() {
+            let c = p.tracks[t].clips[i].clone()
+            if c.src is Src.Text { style } { items.push((c.start, c.end(), style.text.clone())) }
+        }
+    }
+    items.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let out = ""
+    for i in 0..items.len() {
+        let n = i + 1
+        out.push("$n\n${srt_stamp(p.secs(items[i].0))} --> ${srt_stamp(p.secs(items[i].1))}\n${items[i].2}\n\n")
+    }
+    out
+}
