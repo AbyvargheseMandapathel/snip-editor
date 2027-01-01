@@ -613,6 +613,32 @@ priv fn t_trim_clip(mut p: Project, a: std.json.Value) -> str fails { Fail } {
     jobj([("clip", clip_json(p, find_clip(p, i)?, false))])
 }
 
+priv fn t_extract_audio(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let id = ji(a, "clip_id") ?? { fail no("\"clip_id\" is needed") }
+    let loc = p.locate(id) ?? { fail no("There is no clip with id $id. Call get_project for the current ids.") }
+    unlocked(p, [id])?
+    let c = p.tracks[loc.0].clips[loc.1].clone()
+    let mid = match c.src {
+        Src.Media { id: m } => m
+        _ => fail no("\"${c.name}\" is not a video clip, so it has no sound to take out")
+    }
+    let mi = p.media_ix(mid) ?? { fail no("The file of \"${c.name}\" is missing") }
+    if p.media[mi].kind != MediaKind.Video { fail no("\"${c.name}\" is not a video clip, so it has no sound to take out") }
+    if !p.media[mi].has_audio { fail no("\"${c.name}\" has no sound") }
+    if p.tracks[loc.0].kind != TrackKind.Video { fail no("\"${c.name}\" is already on a sound track") }
+    if c.muted { fail no("The sound of \"${c.name}\" is already taken out (the clip is silent)") }
+    // The sound clip is a copy that uses the same part of the file, at the same time and speed.
+    let ac = c.clone()
+    ac.id = p.id()
+    ac.name = "${c.name} (sound)"
+    ac.trans = .None
+    let ti = p.free_track(TrackKind.Audio, c.start, c.len, .None)
+    let nid = p.insert(ti, ac)
+    // Look the video clip up again: adding a track or a clip may have moved it.
+    if p.locate(id) is .Some(l2) { p.tracks[l2.0].clips[l2.1].muted = true }
+    jobj([("sound_clip_id", "$nid"), ("track", jq(p.tracks[ti].name.clone())), ("video_clip_id", "$id")])
+}
+
 priv fn t_split_clips(mut p: Project, a: std.json.Value) -> str fails { Fail } {
     let t = need_at(p, a, "time")?
     let ids: Vec<u64> = []
@@ -1043,6 +1069,7 @@ priv fn run_edit(mut p: Project, name: str, a: std.json.Value) -> str fails { Fa
         "update_clips" => t_update_clips(mut p, a)?
         "trim_clip" => t_trim_clip(mut p, a)?
         "split_clips" => t_split_clips(mut p, a)?
+        "extract_audio" => t_extract_audio(mut p, a)?
         "delete_clips" => t_delete_clips(mut p, a)?
         "set_keyframes" => t_set_keyframes(mut p, a)?
         "speed_curve" => t_speed_curve(mut p, a)?

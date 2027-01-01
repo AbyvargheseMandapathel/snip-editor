@@ -682,7 +682,7 @@ pub fn build_graph(p: Project, w0: f64, w1: f64, mode: u8, out_w: u32, work: str
                 }
                 _ => ()
             }
-            if !(t.hidden) && mode != 1 {
+            if !(t.hidden) && mode != 1 && t.kind == TrackKind.Video {
                 cur = layer(mut g, p, c, cur, ci, ix, w0, w1, work)
             }
             // mode 2 is a GIF, which cannot hold sound

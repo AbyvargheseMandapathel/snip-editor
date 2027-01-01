@@ -34,6 +34,7 @@ pub enum Msg {
     Drag { id: u64, mode: u8, kind: u8, dx: f32, y: f32, rel: f32, rw: f32 }
     AddMedia { id: u64 }
     LTab { i: u64 }
+    ExtractAudio
     Mem
     RamDrag { kind: u8, dx: f32, dy: f32 }
     Thumbs
@@ -560,6 +561,7 @@ priv fn transport(a: App, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets { left: 16.0, top: 6.0, right: 16.0, bottom: 6.0, specified: true } })
     v.row("tr", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: TRANSPORT_H }, style: bar }) { mut v =>
         pbtn(mut v, "split", "Split (S)", Msg.Split, false)
+        pbtn(mut v, "xaud", "Extract audio", Msg.ExtractAudio, false)
         pbtn(mut v, "nl", "◀ Move", Msg.Nudge { secs: -0.5 }, false)
         pbtn(mut v, "nr", "Move ▶", Msg.Nudge { secs: 0.5 }, false)
         pbtn(mut v, "tl1", "Trim in −", Msg.TrimL { secs: -0.25 }, false)
@@ -633,7 +635,7 @@ priv fn track_row(a: App, mut v: ui.View<Msg>, t: u64, pps: f32, fps: f64) {
                     .None => false
                 }
                 let w = std.num.max(p.secs(shown.len) * pps.to_f64(), 3.0).to_f32()
-                let col = clip_colour(p, cl)
+                let col = if tr.kind == TrackKind.Audio { c(0x3a8f4f) } else { clip_colour(p, cl) }
                 let st = v.style(ui.Style {
                     bg: .Some(col), hover_bg: .Some(col.with_alpha(0.85)), radius: 4.0,
                     border_w: if selected { 2.0 } else { 0.0 }, border: .Some(c(0xffffff)),
@@ -646,7 +648,7 @@ priv fn track_row(a: App, mut v: ui.View<Msg>, t: u64, pps: f32, fps: f64) {
                 v.stack("cw${cid}", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 38.0 } }) { mut v =>
                     v.button_box("c${cid}", cl.name, .Fixed { pt: w }, .Fixed { pt: 38.0 }, st, Msg.Select { id: cid })
                     v.on_drag({ ev => drag_msg(cid, 0, ev) })
-                    if w > 170.0 && cl.media() is .Some(cmid) {
+                    if w > 170.0 && tr.kind == TrackKind.Video && cl.media() is .Some(cmid) {
                         if thumb_of(a, cmid) is .Some(t) {
                             let tw = std.f32.min(38.0 * t.w.to_f32() / t.h.to_f32(), 70.0)
                             v.row("ct${cid}", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0, specified: true } }) { mut v =>
@@ -923,6 +925,14 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             }
         }
         .LTab { i } => a.ltab = i
+        .ExtractAudio => {
+            if a.sel is .Some(id) {
+                let r = tc(mut a, "extract_audio", "{\"clip_id\":$id}")
+                a.note = if r.ok { "Sound taken out onto its own track." } else { r.text.clone() }
+            } else {
+                a.note = "Select a video clip on the timeline first."
+            }
+        }
         .Mem => {
             a.ram_mb = mem_mb()
             cmds.after(std.time.millis(1000), Msg.Mem)

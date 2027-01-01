@@ -26,7 +26,7 @@
 - [The editor](#the-editor)
 - [Editing with an AI](#editing-with-an-ai)
 - [What you can do to a clip](#what-you-can-do-to-a-clip)
-- [The 31 AI tools](#the-31-ai-tools)
+- [The 32 AI tools](#the-32-ai-tools)
 - [Export](#export)
 - [Build from source](#build-from-source)
 - [How it works](#how-it-works)
@@ -64,7 +64,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 | **Monitor** (centre) | Play, previous and next frame, and the time under the picture. The real picture, drawn by ffmpeg. While the timeline plays, one ffmpeg draws the next few seconds ahead of the playhead, so the picture keeps the project frame rate (30 frames a second for a 30 fps project). Playback waits about a second at the start to fill that buffer, and the playhead follows the clock, so the sound stays in step. |
 | **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *FX*, *Key* (green screen and masks) and *Sound*. Every number has `-` and `+` steps and a reset button. |
 | **RAM box** (bottom right) | Shows how much memory Snip is using right now, updated every second. Drag it anywhere. |
-| **Tools row** | Split, Move, Trim in and out, Delete, and timeline zoom. |
+| **Tools row** | Split, **Extract audio** (copies the selected video's sound onto its own green sound track and silences the video, so each can be trimmed, moved, faded or deleted separately), Move, Trim in and out, Delete, and timeline zoom. |
 | **Timeline** | Video tracks (V1, V2, ...) and sound tracks (A1, A2, ...). Each track can be hidden, muted or locked. Tracks higher in the list cover the ones below. |
 
 **Mouse**
@@ -147,14 +147,14 @@ These are the names the tools and the inspector accept. `list_options` returns t
 
 ---
 
-## The 31 AI tools
+## The 32 AI tools
 
 | Group | Tools |
 |---|---|
 | **Read** | `get_project`, `list_options`, `get_status` |
 | **Media** | `import_media`, `remove_silence`, `mark_beats`, `detect_scenes`, `reverse_clip` |
 | **Build the timeline** | `add_clip`, `add_title`, `add_captions`, `add_shape`, `update_track` |
-| **Change clips** | `update_clips`, `trim_clip`, `split_clips`, `delete_clips`, `set_keyframes`, `speed_curve`, `apply_look`, `set_transition` |
+| **Change clips** | `update_clips`, `trim_clip`, `split_clips`, `extract_audio`, `delete_clips`, `set_keyframes`, `speed_curve`, `apply_look`, `set_transition` |
 | **Project** | `set_project`, `set_markers`, `project_file` |
 | **Batching and history** | `edit_batch` (many edits, one undo step), `undo`, `redo` |
 | **Show the person** | `playhead` (move the playhead or select clips), `preview_frame` |
@@ -202,7 +202,7 @@ Folders only organise the files. All of them belong to one `snip` namespace, so 
 | `core/presets.blood` | Title styles, filters, effects |
 | `core/project_io.blood` | Project files |
 | `render/render.blood`, `render/ffx.blood` | Builds the ffmpeg filter graph (export and preview) and runs ffmpeg |
-| `tools/tools.blood`, `tools_schema.blood`, `media_tools.blood`, `jsonw.blood`, `server.blood` | The 31 tools and the MCP server |
+| `tools/tools.blood`, `tools_schema.blood`, `media_tools.blood`, `jsonw.blood`, `server.blood` | The 32 tools and the MCP server |
 | `tools/live.blood` | The link between `--mcp` and an open window |
 | `ui/window.blood` | The editor window |
 | `tests/` | Tests for the editing core, the graph builder and the tools |
