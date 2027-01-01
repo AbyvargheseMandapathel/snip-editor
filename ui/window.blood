@@ -33,6 +33,11 @@ pub enum Msg {
     Live
     Drag { id: u64, mode: u8, kind: u8, dx: f32, rel: f32, rw: f32 }
     AddMedia { id: u64 }
+    LTab { i: u64 }
+    Thumbs
+    ApplyFilter { i: u64 }
+    ApplyEffect { i: u64 }
+    ApplyTrans { i: u64 }
     LibDrag { id: u64, kind: u8, x: f32, y: f32, rw: f32 }
     PasteFiles
     Settle { tok: u64 }
@@ -59,6 +64,8 @@ pub struct App {
     pub live_on: bool
     pub drag: Option<DragSt>
     pub lib_drag: Option<u64>
+    pub ltab: u64
+    pub thumbs: Vec<Thumb>
     pub frame: ui.ImageId
     pub frame_head: i64
     pub frame_ver: u64
@@ -77,7 +84,7 @@ priv fn default_export() -> str needs { std.sys.Env } {
 }
 
 pub fn app_new() -> App needs { std.sys.Env } {
-    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0 }
+    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0 }
 }
 
 // ---------------------------------------------------------------- palette
@@ -185,8 +192,18 @@ priv fn top_bar(a: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// Width of a library card in points.
-priv const CARD_W: f32 = 222.0
+/// Width of the library panel's content, in points.
+priv const CARD_W: f32 = 272.0
+/// A picture card: two fit side by side in the panel.
+priv const TILE_W: f32 = 132.0
+priv const TILE_H: f32 = 74.0
+
+priv fn thumb_of(a: App, mid: u64) -> Option<Thumb> {
+    for i in 0..a.thumbs.len() {
+        if a.thumbs[i].mid == mid && a.thumbs[i].w > 0 { return .Some(a.thumbs[i].clone()) }
+    }
+    .None
+}
 
 priv fn media_meta(m: Media) -> str {
     let kind = match m.kind {
@@ -200,24 +217,39 @@ priv fn media_meta(m: Media) -> str {
     "$kind  ${whole / 60}:${if sec < 10 { "0$sec" } else { "$sec" }}"
 }
 
+/// One imported file as a picture card: drag it onto a track, or press + to add it at the playhead.
 priv fn media_card(a: App, mut v: ui.View<Msg>, m: Media) {
     let mid = m.id
     let dragging = a.lib_drag is .Some(d) && d == mid
-    let card = v.style(ui.Style {
-        bg: .Some(if dragging { c(0x2f3542) } else { PANEL2() }), hover_bg: .Some(c(0x262a33)), radius: 6.0,
-        color: .Some(TEXT()), font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Left),
-        pad: ui.Insets { left: 10.0, top: 4.0, right: 6.0, bottom: 4.0, specified: true },
-    })
+    let tile = v.style(ui.Style { bg: .Some(if dragging { c(0x2f3542) } else { c(0x0c0d10) }), radius: 6.0, clip_children: true })
+    let glass = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.10)), pressed_bg: .Some(ui.Color.srgb(255, 255, 255, 0.16)), radius: 6.0 })
+    let small = v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let meta = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
     let plus = v.style(ui.Style {
-        bg: .Some(ACCENT()), hover_bg: .Some(c(0xd8ff55)), radius: 6.0, color: .Some(c(0x0a0a0c)),
-        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true },
+        bg: .Some(ACCENT()), hover_bg: .Some(c(0xd8ff55)), radius: 5.0, color: .Some(c(0x0a0a0c)),
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
     })
-    v.row("mr${mid}", ui.Box { w: .Fill, gap: 6.0, h: .Fixed { pt: 44.0 } }) { mut v =>
-        v.stack("mw${mid}", ui.Box { w: .Fixed { pt: CARD_W - 40.0 }, h: .Fixed { pt: 44.0 } }) { mut v =>
-            v.button_box("mb${mid}", "${m.name}\n${media_meta(m)}", .Fixed { pt: CARD_W - 40.0 }, .Fixed { pt: 44.0 }, card, Msg.Step { frames: 0 })
+    v.col("mc${mid}", ui.Box { w: .Fixed { pt: TILE_W }, gap: 3.0 }) { mut v =>
+        v.stack("ms${mid}", ui.Box { w: .Fixed { pt: TILE_W }, h: .Fixed { pt: TILE_H }, style: tile }) { mut v =>
+            if thumb_of(a, mid) is .Some(t) {
+                let asp = t.w.to_f32() / t.h.to_f32()
+                let iw: f32 = if TILE_W / asp > TILE_H { TILE_H * asp } else { TILE_W }
+                let ih: f32 = iw / asp
+                v.image("mi${mid}", ui.Size { w: iw, h: ih }, t.img)
+            } else {
+                v.text("mk${mid}", if m.kind == MediaKind.Audio { "♪" } else { "…" }, v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+            }
+            v.button_box("mb${mid}", "", .Fixed { pt: TILE_W }, .Fixed { pt: TILE_H }, glass, Msg.Step { frames: 0 })
             v.on_drag({ ev => lib_drag_msg(mid, ev) })
         }
-        v.button_box("ma${mid}", "+", .Fixed { pt: 34.0 }, .Fixed { pt: 44.0 }, plus, Msg.AddMedia { id: mid })
+        v.row("mn${mid}", ui.Box { w: .Fixed { pt: TILE_W }, align: .Center, gap: 4.0 }) { mut v =>
+            v.col("mt${mid}", ui.Box { gap: 0.0 }) { mut v =>
+                v.text("mnm${mid}", short_text(m.name, 15), small)
+                v.text("mmt${mid}", media_meta(m), meta)
+            }
+            v.space()
+            v.button_box("ma${mid}", "+", .Fixed { pt: 24.0 }, .Fixed { pt: 22.0 }, plus, Msg.AddMedia { id: mid })
+        }
     }
 }
 
@@ -226,38 +258,111 @@ priv fn panel_title(mut v: ui.View<Msg>, key: str, label: str) {
     v.text(key, label, st)
 }
 
+priv fn chip_msg(kind: u64, i: u64) -> Msg {
+    match kind {
+        0 => Msg.ApplyEffect { i }
+        1 => Msg.ApplyFilter { i }
+        _ => Msg.ApplyTrans { i }
+    }
+}
+
+/// A two-column grid of named presets. Pressing one applies it to the selected clip.
+priv fn chip_grid(a: App, mut v: ui.View<Msg>, kind: u64, names: Vec<str>) {
+    let muted = v.style(ui.Style { color: .Some(MUTED()) })
+    let chip = v.style(ui.Style {
+        bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2f3a)), radius: 6.0, color: .Some(TEXT()),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR), pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0, specified: true },
+    })
+    v.text("chint${kind}", if a.sel is .Some(_) { "Pick one to apply to the selected clip" } else { "Select a clip on the timeline first" }, muted)
+    let n = names.len()
+    let i: u64 = 0
+    while i < n {
+        v.row("cr${kind}_$i", ui.Box { gap: 6.0 }) { mut v =>
+            v.button_box("cb${kind}_$i", names[i].clone(), .Fixed { pt: 132.0 }, .Fixed { pt: 34.0 }, chip, chip_msg(kind, i))
+            if i + 1 < n {
+                let j = i + 1
+                v.button_box("cb${kind}_$j", names[j].clone(), .Fixed { pt: 132.0 }, .Fixed { pt: 34.0 }, chip, chip_msg(kind, j))
+            }
+        }
+        i += 2
+    }
+}
+
+priv fn look_names(looks: Vec<Look>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..looks.len() { out.push(looks[i].name.clone()) }
+    out
+}
+
+priv fn lib_trans_names() -> Vec<str> {
+    let out: Vec<str> = ["None"]
+    let all = transkind_all()
+    for i in 0..all.len() { out.push(all[i].name()) }
+    out
+}
+
+/// The row of library tabs. Short labels and a small font keep all six on one line.
+priv fn lib_tabs(a: App, mut v: ui.View<Msg>) {
+    let labels: Vec<str> = ["Media", "FX", "Filters", "Trans", "Layers", "Export"]
+    let row = v.style(ui.Style { bg: .Some(c(0x0c0d10)), radius: 8.0, pad: ui.Insets.all(3.0) })
+    v.row("ltabs", ui.Box { gap: 2.0, style: row }) { mut v =>
+        for i in 0..labels.len() {
+            let on = a.ltab == i
+            let st = v.style(ui.Style {
+                bg: .Some(if on { PANEL2() } else { c(0x0c0d10) }), hover_bg: .Some(c(0x262a33)), radius: 6.0,
+                color: .Some(if on { ACCENT() } else { TEXT() }), font: ui.Font.sized(11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                text_align: .Some(ui.TextAlign.Center), pad: ui.Insets { left: 1.0, top: 0.0, right: 1.0, bottom: 0.0, specified: true },
+            })
+            v.button_box("lt${i}", labels[i].clone(), .Fixed { pt: 42.0 }, .Fixed { pt: 28.0 }, st, Msg.LTab { i })
+        }
+    }
+}
+
 priv fn library(a: App, mut v: ui.View<Msg>) {
     let panel = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets.all(14.0) })
     let muted = v.style(ui.Style { color: .Some(MUTED()) })
-    v.scroll("lib", ui.Box { w: .Fixed { pt: 250.0 }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
-        panel_title(mut v, "mt", "MEDIA")
-        v.row("mbtns", ui.Box { gap: 6.0 }) { mut v =>
-            pbtn(mut v, "imp_go", "Import", Msg.Import, false)
-            pbtn(mut v, "imp_paste", "Paste (Ctrl+V)", Msg.PasteFiles, false)
-        }
-        if a.e.p.media.len() == 0 {
-            v.text("nomedia", "No files yet. Drag files here from Explorer, or copy them and press Ctrl+V.", muted)
-        } else {
-            v.text("mhint", "Drag a file onto a track, or press +", muted)
-        }
-        for i in 0..a.e.p.media.len() { media_card(a, mut v, a.e.p.media[i].clone()) }
-        ui.kit.field(mut v, "imp", "Or type a file path, then press Import", a.import_f, .Dark, { move c => Msg.ImportPath { c } })
-        v.spacer("sp", .Fixed { pt: 6.0 }, .Fixed { pt: 6.0 })
-        panel_title(mut v, "lt", "ADD TO TIMELINE")
-        v.row("add1", ui.Box { gap: 6.0 }) { mut v =>
+    v.scroll("lib", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        lib_tabs(a, mut v)
+        if a.ltab == 0 {
+            v.row("mbtns", ui.Box { gap: 6.0 }) { mut v =>
+                pbtn(mut v, "imp_go", "Import", Msg.Import, false)
+                pbtn(mut v, "imp_paste", "Paste (Ctrl+V)", Msg.PasteFiles, false)
+            }
+            if a.e.p.media.len() == 0 {
+                v.text("nomedia", "No files yet. Drag files here from Explorer, or copy them and press Ctrl+V.", muted)
+            } else {
+                v.text("mhint", "Drag a picture onto a track, or press +", muted)
+            }
+            let n = a.e.p.media.len()
+            let i: u64 = 0
+            while i < n {
+                v.row("mg$i", ui.Box { gap: 8.0 }) { mut v =>
+                    media_card(a, mut v, a.e.p.media[i].clone())
+                    if i + 1 < n { media_card(a, mut v, a.e.p.media[i + 1].clone()) }
+                }
+                i += 2
+            }
+            ui.kit.field(mut v, "imp", "Or type a file path, then press Import", a.import_f, .Dark, { move c => Msg.ImportPath { c } })
+        } else if a.ltab == 1 {
+            chip_grid(a, mut v, 0, look_names(effects()))
+        } else if a.ltab == 2 {
+            chip_grid(a, mut v, 1, look_names(filters()))
+        } else if a.ltab == 3 {
+            chip_grid(a, mut v, 2, lib_trans_names())
+        } else if a.ltab == 4 {
+            panel_title(mut v, "lt", "ADD TO TIMELINE AT THE PLAYHEAD")
             pbtn(mut v, "add_title", "Title", Msg.AddTitle, false)
             pbtn(mut v, "add_colour", "Colour", Msg.AddColour, false)
-        }
-        v.row("add2", ui.Box { gap: 6.0 }) { mut v =>
             pbtn(mut v, "add_grad", "Gradient", Msg.AddGradient, false)
-            pbtn(mut v, "add_adj", "Adjust", Msg.AddAdjust, false)
-        }
-        v.spacer("sp2", .Fixed { pt: 6.0 }, .Fixed { pt: 6.0 })
-        panel_title(mut v, "et", "EXPORT")
-        ui.kit.field(mut v, "exp", "File to write (mp4, mov, webm, gif, mp3, wav)", a.export_f, .Dark, { move c => Msg.ExportPath { c } })
-        if a.busy {
-            ui.kit.progress_bar(mut v, "expbar", a.progress, 0.0, .Dark)
-            pbtn(mut v, "expcancel", "Cancel export", Msg.CancelExport, false)
+            pbtn(mut v, "add_adj", "Adjustment layer", Msg.AddAdjust, false)
+        } else {
+            panel_title(mut v, "et", "EXPORT")
+            ui.kit.field(mut v, "exp", "File to write (mp4, mov, webm, gif, mp3, wav)", a.export_f, .Dark, { move c => Msg.ExportPath { c } })
+            pbtn(mut v, "exp_go", if a.busy { "Exporting…" } else { "Export" }, Msg.Export, true)
+            if a.busy {
+                ui.kit.progress_bar(mut v, "expbar", a.progress, 0.0, .Dark)
+                pbtn(mut v, "expcancel", "Cancel export", Msg.CancelExport, false)
+            }
         }
         if a.note.len() > 0 { v.text("note", a.note, muted) }
     }
@@ -265,11 +370,11 @@ priv fn library(a: App, mut v: ui.View<Msg>) {
 
 priv fn preview(a: App, mut v: ui.View<Msg>) {
     let p = a.e.p
-    let pw: f32 = 420.0
+    let pw: f32 = 400.0
     let ph: f32 = pw * p.h.to_f32() / p.w.to_f32()
     let k: f32 = pw / p.w.to_f32()
     let frame = v.style(ui.Style { bg: .Some(c(0x000000)), radius: 4.0, clip_children: true, border_w: 1.0, border: .Some(LINE()) })
-    let area = v.style(ui.Style { bg: .Some(BG()), pad: ui.Insets.all(20.0) })
+    let area = v.style(ui.Style { bg: .Some(BG()), pad: ui.Insets.all(12.0) })
     let items = scene_build(p, a.head.to_f64())
     v.col("pv", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: area }) { mut v =>
         v.stack("frame", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: frame }) { mut v =>
@@ -288,7 +393,12 @@ priv fn preview(a: App, mut v: ui.View<Msg>) {
             }
         }
         let muted = v.style(ui.Style { color: .Some(MUTED()) })
-        v.text("tc", secs_text(p, a.head), v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }))
+        v.row("pctl", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            pbtn(mut v, "back", "◀", Msg.Step { frames: -1 }, false)
+            pbtn(mut v, "play", if a.playing { "Pause" } else { "Play" }, Msg.Play, true)
+            pbtn(mut v, "fwd", "▶", Msg.Step { frames: 1 }, false)
+            v.text("tc", "${secs_text(p, a.head)}  /  ${secs_text(p, p.len())}", v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
+        }
         if items.len() == 0 { v.text("empty", "Nothing at this time", muted) }
     }
 }
@@ -392,11 +502,6 @@ priv fn param_row(mut v: ui.View<Msg>, cl: Clip, info: ParamInfo) {
 priv fn transport(a: App, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets { left: 16.0, top: 6.0, right: 16.0, bottom: 6.0, specified: true } })
     v.row("tr", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: TRANSPORT_H }, style: bar }) { mut v =>
-        pbtn(mut v, "back", "◀", Msg.Step { frames: -1 }, false)
-        pbtn(mut v, "play", if a.playing { "Pause" } else { "Play" }, Msg.Play, true)
-        pbtn(mut v, "fwd", "▶", Msg.Step { frames: 1 }, false)
-        v.text("tcode", secs_text(a.e.p, a.head), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
-        v.space()
         pbtn(mut v, "split", "Split (S)", Msg.Split, false)
         pbtn(mut v, "nl", "◀ Move", Msg.Nudge { secs: -0.5 }, false)
         pbtn(mut v, "nr", "Move ▶", Msg.Nudge { secs: 0.5 }, false)
@@ -484,6 +589,15 @@ priv fn track_row(a: App, mut v: ui.View<Msg>, t: u64, pps: f32, fps: f64) {
                 v.stack("cw${cid}", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 38.0 } }) { mut v =>
                     v.button_box("c${cid}", cl.name, .Fixed { pt: w }, .Fixed { pt: 38.0 }, st, Msg.Select { id: cid })
                     v.on_drag({ ev => drag_msg(cid, 0, ev) })
+                    if w > 170.0 && cl.media() is .Some(cmid) {
+                        if thumb_of(a, cmid) is .Some(t) {
+                            let tw = std.f32.min(38.0 * t.w.to_f32() / t.h.to_f32(), 70.0)
+                            v.row("ct${cid}", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0, specified: true } }) { mut v =>
+                                v.space()
+                                v.image("cim${cid}", ui.Size { w: tw - 8.0, h: 30.0 }, t.img)
+                            }
+                        }
+                    }
                     if w > 30.0 {
                         v.row("cm${cid}", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.all(0.0) }) { mut v =>
                             v.rect("ml${cid}", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: mark })
@@ -522,6 +636,16 @@ priv fn place_media(mut a: App, id: u64, start: f64, track: str) needs { std.sys
     if r.ok {
         let cid = ji(std.json.Value.parse(r.text) catch { std.json.Bad { .. } => std.json.Value.Null }, "id")
         if cid is .Some(x) { a.sel = .Some(x) }
+    }
+}
+
+/// Runs a tool on the selected clip, or says that none is selected.
+priv fn apply_to_selected(mut a: App, tool: str, rest: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.sel is .Some(id) {
+        let r = tc(mut a, tool, "{\"ids\":[$id],$rest}")
+        a.note = if r.ok { "" } else { r.text.clone() }
+    } else {
+        a.note = "Select a clip on the timeline first."
     }
 }
 
@@ -705,6 +829,11 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 }
             }
         }
+        .LTab { i } => a.ltab = i
+        .Thumbs => ()
+        .ApplyFilter { i } => apply_to_selected(mut a, "apply_look", "\"name\":${jq(filters()[i].name.clone())}")
+        .ApplyEffect { i } => apply_to_selected(mut a, "apply_look", "\"name\":${jq(effects()[i].name.clone())}")
+        .ApplyTrans { i } => apply_to_selected(mut a, "set_transition", "\"kind\":${jq(lib_trans_names()[i].clone())},\"duration\":0.7")
         .AddMedia { id } => {
             place_media(mut a, id, p.secs(a.head), "")
         }
@@ -784,7 +913,30 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         a.tok += 1
         cmds.after(std.time.millis(220), Msg.Settle { tok: a.tok })
     }
+    if a.e.p.media.len() > a.thumbs.len() { cmds.after(std.time.millis(30), Msg.Thumbs) }
     move cmds
+}
+
+/// Makes the pictures for up to two newly imported files per turn, so the window stays responsive.
+priv fn thumbs_step(mut a: App, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let done: u64 = 0
+    for i in 0..a.e.p.media.len() {
+        if done >= 2 { break }
+        let m = a.e.p.media[i].clone()
+        let have = false
+        for j in 0..a.thumbs.len() { if a.thumbs[j].mid == m.id { have = true } }
+        if have { continue }
+        let img = ui.ImageId.none()
+        let tw: u64 = 0
+        let th: u64 = 0
+        if media_thumb(m.clone(), 160) is .Some(f) {
+            tw = f.w
+            th = f.h
+            img = sh.replace_image(img, f.rgba, f.w, f.h)
+        }
+        a.thumbs.push(Thumb { mid: m.id, img, w: tw, h: th })
+        done += 1
+    }
 }
 
 priv fn refresh_frame(mut a: App, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env } {
@@ -825,6 +977,10 @@ pub fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, st
                     refresh_frame(mut app, mut sh)
                     scene.invalidate()
                 }
+                if app.e.p.media.len() > app.thumbs.len() {
+                    thumbs_step(mut app, mut sh)
+                    scene.invalidate()
+                }
                 pump = drv.after_on(mut scene)
             }
         }
@@ -834,6 +990,14 @@ pub fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, st
 }
 
 // ---------------------------------------------------------------- dragging
+
+/// A small picture of an imported file, drawn in the library and on its clips.
+pub struct Thumb {
+    pub mid: u64
+    pub img: ui.ImageId
+    pub w: u64
+    pub h: u64
+}
 
 /// A clip being dragged: what it does and how far the pointer has moved.
 pub struct DragSt {

@@ -60,16 +60,15 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 
 | Area | What it does |
 |---|---|
-| **Media** (top left) | Every imported file is a card with its name, type and length. **Drag files in from Explorer**, press *Import* with a typed path, or copy files in Explorer and press **Ctrl+V**. Video, pictures, sound and `.srt` subtitles are supported. |
-| **Add to timeline** (left, below the media) | Title, Colour, Gradient and Adjustment layer. An adjustment layer applies its colour settings and effects to everything below it. |
-| **Preview** (centre) | The real picture, drawn by ffmpeg a moment after you stop moving. While the timeline plays it falls back to a simple block preview. |
+| **Library tabs** (left) | **Media**: every imported file is a picture card with its name, type and length. Drag files in from Explorer, press *Import*, or copy files and press **Ctrl+V**. **FX**, **Filters** and **Trans**: pick one to apply it to the selected clip. **Layers**: Title, Colour, Gradient and Adjustment layer (an adjustment layer applies its settings to everything below it). **Export**: the file to write and the Export button. |
+| **Monitor** (centre) | Play, previous and next frame, and the time under the picture. The real picture, drawn by ffmpeg a moment after you stop moving. While the timeline plays it falls back to a simple block preview. |
 | **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *FX*, *Key* (green screen and masks) and *Sound*. Every number has `-` and `+` steps and a reset button. |
-| **Transport** | Previous and next frame, Play, Split, Move, Trim in and out, Delete, and timeline zoom. |
+| **Tools row** | Split, Move, Trim in and out, Delete, and timeline zoom. |
 | **Timeline** | Video tracks (V1, V2, ...) and sound tracks (A1, A2, ...). Each track can be hidden, muted or locked. Tracks higher in the list cover the ones below. |
 
 **Mouse**
 
-- **Drag a media card onto a track** to place it at that point. The top bar tells you the track and time while you drag. If the spot is taken, Snip first looks for free room, and only then pushes later clips along.
+- **Drag a picture card onto a track** to place it at that point. The top bar tells you the track and time while you drag. If the spot is taken, Snip first looks for free room, and only then pushes later clips along.
 - Press **+** on a card to add the file at the playhead.
 - Drag a clip to move it.
 - Drag the left or right end of a clip to trim it.

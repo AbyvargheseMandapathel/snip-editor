@@ -431,6 +431,21 @@ pub fn render_raw(e: Engine, t: f64, w: u32) -> Option<RawFrame> needs { std.sys
     .Some(RawFrame { rgba: bytes, w: ww, h: total / (ww * 4) })
 }
 
+/// A small picture of a video or image file (a frame a little way in), `w` pixels wide.
+pub fn media_thumb(m: Media, w: u32) -> Option<RawFrame> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if m.kind == MediaKind.Audio { return .None }
+    let out = "${temp_dir()}/snip_thumb.rgba"
+    let at = if m.kind == MediaKind.Video { std.f64.min(std.f64.max(m.dur * 0.1, 0.0), 2.0) } else { 0.0 }
+    let r = run_prog("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-ss", jn(at), "-i", m.edit_path(), "-frames:v", "1",
+        "-vf", "scale=${w}:-2", "-f", "rawvideo", "-pix_fmt", "rgba", out.clone()])
+    if r.code != 0 { return .None }
+    let bytes = std.sys.Fs.read(out) catch { std.sys.IoError { .. } => return .None }
+    let total = bytes.len()
+    let ww = w.to_u64()
+    if total == 0 || total % (ww * 4) != 0 { return .None }
+    .Some(RawFrame { rgba: bytes, w: ww, h: total / (ww * 4) })
+}
+
 /// Paths of the files copied in Explorer (the clipboard's file list).
 pub fn clipboard_files() -> Vec<str> needs { std.sys.Process } {
     let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Format FileDropList | ForEach-Object { $$_.FullName }"])
