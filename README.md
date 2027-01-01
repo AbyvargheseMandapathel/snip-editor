@@ -99,6 +99,27 @@ claude mcp add --scope user snip -- C:\path\to\snip.exe --mcp
 
 Any other MCP client works the same way: start `snip.exe --mcp` as a stdio server.
 
+**Where is `snip.exe`?** The installer puts it at `%LOCALAPPDATA%\Programs\Snip\snip.exe` (for example `C:\Users\you\AppData\Local\Programs\Snip\snip.exe`). If you downloaded the plain `snip.exe`, use wherever you saved it.
+
+| Agent | How to connect it |
+|---|---|
+| **Claude Code** | Run `claude mcp add --scope user snip -- "C:\Users\you\AppData\Local\Programs\Snip\snip.exe" --mcp`, then `claude mcp list` should show `snip`. |
+| **Claude Desktop** | Open `%APPDATA%\Claude\claude_desktop_config.json` and add the block below, then restart Claude Desktop. |
+| **Cursor, VS Code and other editors** | Add the same block to the editor's MCP settings file (Cursor: `.cursor/mcp.json`; VS Code: `.vscode/mcp.json`, where the top-level key is `servers`). |
+
+```json
+{
+  "mcpServers": {
+    "snip": {
+      "command": "C:\\Users\\you\\AppData\\Local\\Programs\\Snip\\snip.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+Then ask the agent something like *"Use Snip: import C:\clips\a.mp4, put it on the timeline and add a title"*. Snip also needs `ffmpeg` on your PATH, and the agent starts `snip.exe --mcp` itself, so you do not have to start anything first.
+
 <p align="center">
   <img src="assets/screenshot-ai-edit.png" alt="The editor after an assistant changed a clip: the header reads 'AI: update_clips' and the preview shows the new look" width="900">
 </p>
