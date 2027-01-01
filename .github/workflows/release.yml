@@ -1,0 +1,95 @@
+# Builds snip.exe on Windows and attaches it to a GitHub release.
+#
+# Snip depends on packages (mcp, ui, motion) that live in the Blood repository's workspace, so this
+# job installs a pinned Blood release, checks out the Blood sources at the same tag, drops this
+# package into apps/snip and builds it there.
+#
+# Release:  git tag v0.2.1 && git push origin v0.2.1
+# Try it:   Actions tab > release > Run workflow (builds and uploads an artifact, no release)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.30"
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Check out Snip
+        uses: actions/checkout@v4
+        with:
+          path: snip
+
+      - name: Check out Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: >
+          git clone --depth 1 --branch "v$env:BLOOD_VERSION"
+          -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false
+          https://github.com/anomalyco/blood.git blood
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          pwsh -File blood/tools/install/install.ps1 -Version $env:BLOOD_VERSION -InstallRoot $root -NoPathUpdate
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root 'bin')
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          blood --version
+          clang --version
+
+      - name: Build snip.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force blood/apps/snip | Out-Null
+          Copy-Item -Recurse -Force snip/* blood/apps/snip/
+          Push-Location blood/apps/snip
+          blood test
+          blood build . -o snip.exe
+          Pop-Location
+          if (-not (Test-Path blood/apps/snip/snip.exe)) { throw 'snip.exe was not produced' }
+
+      - name: Smoke test the MCP server
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path blood/apps/snip/snip.exe).Path
+          & $exe --version
+          $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          $out = $req | & $exe --mcp
+          Write-Host $out
+          if ($out -notmatch 'snip') { throw 'MCP initialize did not answer' }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item blood/apps/snip/snip.exe dist/snip.exe
+          Compress-Archive -Path dist/snip.exe, snip/README.md -DestinationPath "dist/snip-$tag-windows-x64.zip" -Force
+          Get-FileHash dist/snip.exe, "dist/snip-$tag-windows-x64.zip" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: snip-windows-x64
+          path: dist/*
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
