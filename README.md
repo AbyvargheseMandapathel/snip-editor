@@ -226,7 +226,7 @@ Snip is young. Please read this before you rely on it.
 **Not fully verified**
 
 - Sound playback on Space is built on `ffplay`, but has not been confirmed to produce sound on every machine.
-- Export has been run on simple projects. Some combinations of effects, masks, blend modes and animation in one filter graph may fail in ffmpeg. If an export fails, `get_status` reports the error.
+- Export: every filter, effect, transition, blend mode, mask and title animation has been exported on its own (102 exports, all produced a playable file with the right length). The output was not inspected frame by frame, and combinations of several effects, masks and animations in one project are untested, so some may fail in ffmpeg. If an export fails, `get_status` reports the error.
 - `mark_beats`, `detect_scenes` and `reverse_clip` are lightly tested.
 - Nothing automated tests rendering, the media tools or the window. The 37 tests cover the editing core.
 - `Ctrl+V` import of files copied in Explorer is untested on many setups.
