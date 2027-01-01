@@ -227,12 +227,17 @@ Folders only organise the files. All of them belong to one `snip` namespace, so 
 
 Snip is young. Please read this before you rely on it.
 
-**Not fully verified**
+**Verified**
 
-- Sound playback on Space is built on `ffplay`, but has not been confirmed to produce sound on every machine.
-- Export: every filter, effect, transition, blend mode, mask and title animation has been exported on its own (102 exports, all produced a playable file with the right length). The output was not inspected frame by frame, and combinations of several effects, masks and animations in one project are untested, so some may fail in ffmpeg. If an export fails, `get_status` reports the error.
-- `mark_beats`, `detect_scenes` and `reverse_clip` are lightly tested.
-- Nothing automated tests rendering, the media tools or the window. The 37 tests cover the editing core.
+- Export: every filter, effect, transition, blend mode, mask and title animation was exported on its own, and 12 random combinations plus one project using most features at once were exported and checked. A blend mode on a rotated clip, a GIF export with sound, and `get_status` reporting the wrong state were found this way and fixed. Each output was checked by ffprobe for length and streams, but not inspected frame by frame. A project with many effects is slow: the large test project took about 90 seconds to export 6 seconds of video.
+- `mark_beats`, `detect_scenes`, `remove_silence` and `reverse_clip` gave correct results on generated test media (known beats, colour cuts, a silent gap, a reversed colour sequence). Real footage is untested. `mark_beats` misses a beat at exactly 0 seconds.
+- The sound pipeline behind Space produces audio (its level was measured) and plays through `ffplay` without errors.
+
+**Not verified**
+
+- I could not hear the sound on Space, so playback on a real speaker is unconfirmed.
+- The 8 render tests in `tests/render_tests.blood` have not been run: `blood test` crashed the compiler with an out-of-memory error. The build passes. The other 29 tests were not confirmed in this run either.
+- Nothing tests the window.
 - `Ctrl+V` import of files copied in Explorer is untested on many setups.
 
 **Export does not always match the preview**
