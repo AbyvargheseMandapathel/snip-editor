@@ -63,6 +63,17 @@ jobs:
           Pop-Location
           if (-not (Test-Path blood/apps/snip/snip.exe)) { throw 'snip.exe was not produced' }
 
+      - name: Add the icon and version details to snip.exe
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.0.0' }
+          $tools = Join-Path $env:RUNNER_TEMP 'rcedit'
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          npm install rcedit --prefix $tools --silent
+          $rc = Join-Path $tools 'node_modules/rcedit/bin/rcedit-x64.exe'
+          & $rc blood/apps/snip/snip.exe --set-icon snip/assets/snip.ico --set-version-string ProductName 'Snip' --set-version-string FileDescription 'Snip video editor' --set-version-string CompanyName 'Snip' --set-file-version $ver --set-product-version $ver
+          if ($LASTEXITCODE -ne 0) { throw 'could not add the icon' }
+
       - name: Smoke test the MCP server
         shell: pwsh
         run: |

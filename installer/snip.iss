@@ -24,6 +24,7 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
+SetupIconFile={#SourcePath}\..\assets\snip.ico
 UninstallDisplayName=Snip {#Version}
 UninstallDisplayIcon={app}\snip.exe
 
