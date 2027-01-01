@@ -545,8 +545,12 @@ priv fn layer(mut g: GB, p: Project, c: Clip, cur: str, idx: u64, in_ix: Option<
             Blend.Normal => "normal"
         }
         g.note("blend modes use the position at the clip middle")
-        let padded = g.add(s, "pad=${p.w}:${p.h}:x=(ow-iw)/2+${n4(pm[P_POS_X])}/100*ow:y=(oh-ih)/2+${n4(pm[P_POS_Y])}/100*oh:color=${neutral}")
-        g.s = "${g.s}[${cur}][${padded}]blend=all_mode=${mode}:enable='${en}'[${o}];\n"
+        // Put the layer on a canvas of the neutral colour. An overlay, not a pad: a rotated or scaled
+        // layer can be larger than the frame, and a pad cannot shrink (ffmpeg rejects it).
+        let canvas = g.src("color=c=${neutral}:s=${p.w}x${p.h}:r=${n4(fps)}:d=${n4(w1 - w0)},format=rgba")
+        let placed = g.lbl()
+        g.s = "${g.s}[${canvas}][${s}]overlay=x='(W-w)/2+${n4(pm[P_POS_X])}/100*W':y='(H-h)/2+${n4(pm[P_POS_Y])}/100*H':eof_action=pass:format=auto[${placed}];\n"
+        g.s = "${g.s}[${cur}][${placed}]blend=all_mode=${mode}:enable='${en}'[${o}];\n"
     }
     let _idx = idx
     o
@@ -679,7 +683,8 @@ pub fn build_graph(p: Project, w0: f64, w1: f64, mode: u8, out_w: u32, work: str
             if !(t.hidden) {
                 cur = layer(mut g, p, c, cur, ci, ix, w0, w1, work)
             }
-            if wants_audio && mode != 3 && mode != 4 {
+            // mode 2 is a GIF, which cannot hold sound
+            if wants_audio && mode != 2 && mode != 3 && mode != 4 {
                 if ix is .Some(i) {
                     if sound(mut g, p, t, c, i, w0, w1) is .Some(a) { sounds.push(a) }
                 }

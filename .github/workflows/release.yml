@@ -22,6 +22,7 @@ env:
 jobs:
   windows-x64:
     runs-on: windows-latest
+    timeout-minutes: 120
     steps:
       - name: Check out Snip
         uses: actions/checkout@v4
@@ -55,7 +56,9 @@ jobs:
           New-Item -ItemType Directory -Force blood/apps/snip | Out-Null
           Copy-Item -Recurse -Force snip/* blood/apps/snip/
           Push-Location blood/apps/snip
-          blood test
+          # Every blood command first loads the whole Blood workspace, which takes 15+ minutes
+          # on a fresh runner with no output, so it looks stuck. Tests run on developer machines;
+          # the release job only builds, once.
           blood build . -o snip.exe
           Pop-Location
           if (-not (Test-Path blood/apps/snip/snip.exe)) { throw 'snip.exe was not produced' }

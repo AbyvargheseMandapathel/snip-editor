@@ -64,7 +64,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 | **Add to timeline** (top left) | Title, Colour, Gradient and Adjustment layer. An adjustment layer applies its colour settings and effects to everything below it. |
 | **Media** (left) | Type or paste a path and press *Import file*, or copy files in Explorer and press **Ctrl+V**. Video, pictures, sound and `.srt` subtitles are supported. |
 | **Preview** (centre) | The real picture, drawn by ffmpeg a moment after you stop moving. While the timeline plays it falls back to a simple block preview. |
-| **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *FX*, *Key* and *Sound*. Every number has `-` and `+` steps and a reset button. |
+| **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *FX*, *Key* (green screen and masks) and *Sound*. Every number has `-` and `+` steps and a reset button. |
 | **Transport** | Previous and next frame, Play, Split, Move, Trim in and out, Delete, and timeline zoom. |
 | **Timeline** | Video tracks (V1, V2, ...) and sound tracks (A1, A2, ...). Each track can be hidden, muted or locked. Tracks higher in the list cover the ones below. |
 
@@ -190,17 +190,21 @@ blood build . -o snip.exe
 
 The [release workflow](.github/workflows/release.yml) does exactly these steps on a Windows runner.
 
-| File | Role |
+Folders only organise the files. All of them belong to one `snip` namespace, so moving a file never changes how code refers to another.
+
+| Path | Role |
 |---|---|
-| `model.blood`, `props.blood`, `params.blood`, `choices.blood` | Project, clips, tracks, keyframes, undo history |
-| `scene.blood` | Works out which layers are visible at a frame (shared by preview and tools) |
-| `presets.blood` | Title styles, filters, effects |
-| `tools.blood`, `tools_schema.blood`, `media_tools.blood`, `jsonw.blood`, `server.blood` | The 31 tools and the MCP server |
-| `render.blood`, `ffx.blood` | Builds the ffmpeg filter graph (export and preview) and runs ffmpeg |
-| `project_io.blood` | Project files |
-| `live.blood` | The link between `--mcp` and an open window |
-| `window.blood` | The editor window |
-| `*_tests.blood` | Tests for the editing core |
+| `main.blood` | Entry point: `snip` opens the window, `snip --mcp` starts the server |
+| `core/model.blood`, `props.blood`, `params.blood`, `choices.blood` | Project, clips, tracks, keyframes, undo history |
+| `core/scene.blood` | Works out which layers are visible at a frame (shared by preview and tools) |
+| `core/presets.blood` | Title styles, filters, effects |
+| `core/project_io.blood` | Project files |
+| `render/render.blood`, `render/ffx.blood` | Builds the ffmpeg filter graph (export and preview) and runs ffmpeg |
+| `tools/tools.blood`, `tools_schema.blood`, `media_tools.blood`, `jsonw.blood`, `server.blood` | The 31 tools and the MCP server |
+| `tools/live.blood` | The link between `--mcp` and an open window |
+| `ui/window.blood` | The editor window |
+| `tests/` | Tests for the editing core, the graph builder and the tools |
+| `assets/` | Logo and screenshots |
 
 ---
 
@@ -241,7 +245,6 @@ Snip is young. Please read this before you rely on it.
 **Missing**
 
 - No drag-and-drop from Explorer (the UI toolkit has no drop event). Copy the files and press `Ctrl+V`.
-- The window is a fixed layout and does not respond to resizing.
 - No keyframe editing controls in the window. Keyframes are set through the AI tools. Numbers change with `-` and `+` steps and cannot be typed or scrubbed.
 - Windows only. The code that starts ffmpeg uses PowerShell and `taskkill`.
 - Needs `ffmpeg` and `ffprobe` on `PATH`.

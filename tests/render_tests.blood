@@ -1,0 +1,81 @@
+namespace snip
+
+priv fn graph(p: Project, w0: f64, w1: f64, mode: u8) -> Graph {
+    provide { std.sys.MemFs } { build_graph(p, w0, w1, mode, 0, "snip_test_work") }
+}
+
+priv fn render_project(audio: bool) -> Project {
+    let p = project_new()
+    let mid = p.id()
+    p.media.push(Media {
+        id: mid, path: "a.mp4", name: "a", kind: MediaKind.Video, dur: 10.0, w: 1920, h: 1080, fps: 30.0,
+        has_audio: audio, codec: "", hdr: false, proxy: .None, missing: false,
+    })
+    let c = p.make_clip(mid, 0) ?? { return p }
+    let id = p.insert(0, c)
+    let _b = p.split(id, 150)
+    p
+}
+
+test "a clip in the window becomes one input and a colour background" {
+    let p = render_project(true)
+    let g = graph(p, 0.0, 2.0, 1)
+    assert g.inputs.len() == 2
+    assert g.inputs[0] == "-i"
+    assert g.inputs[1] == "a.mp4"
+    assert g.script.contains("color=c=")
+    assert g.dur == 2.0
+}
+
+test "a window with no clips has no inputs" {
+    let p = render_project(true)
+    let g = graph(p, 500.0, 501.0, 1)
+    assert g.inputs.len() == 0
+    assert g.script.contains("color=c=")
+    assert !g.has_audio
+}
+
+test "only the clips inside the window are read" {
+    let p = render_project(true)
+    let first = graph(p, 0.0, 1.0, 1)
+    assert first.inputs.len() == 2
+    let both = graph(p, 4.0, 6.0, 1)
+    assert both.inputs.len() == 4
+}
+
+test "sound is mixed only when the file has audio" {
+    let with = graph(render_project(true), 0.0, 2.0, 1)
+    assert with.has_audio
+    let without = graph(render_project(false), 0.0, 2.0, 1)
+    assert !without.has_audio
+}
+
+test "picture-only modes leave the sound out" {
+    let g = graph(render_project(true), 0.0, 2.0, 3)
+    assert !g.has_audio
+}
+
+test "a rotated clip with a blend mode never uses pad, which cannot shrink" {
+    // Rotation makes the layer as large as the frame's diagonal, bigger than the frame.
+    let p = render_project(false)
+    p.tracks[0].clips[0].props.set(P_ROT, 0, 5.0)
+    p.tracks[0].clips[0].blend = Blend.Overlay
+    let g = graph(p, 0.0, 2.0, 1)
+    assert !g.script.contains("pad=")
+    assert g.script.contains("blend=all_mode=overlay")
+}
+
+test "a scaled-up clip with a blend mode never uses pad either" {
+    let p = render_project(false)
+    p.tracks[0].clips[0].props.set(P_SCALE, 0, 150.0)
+    p.tracks[0].clips[0].blend = Blend.Multiply
+    let g = graph(p, 0.0, 2.0, 1)
+    assert !g.script.contains("pad=")
+    assert g.script.contains("blend=all_mode=multiply")
+}
+
+test "a GIF has no sound stream even when the clip has sound" {
+    let g = graph(render_project(true), 0.0, 2.0, 2)
+    assert !g.has_audio
+    assert !g.script.contains("[aout]")
+}

@@ -88,7 +88,7 @@ pub fn t_export(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std
         args.push("-map")
         args.push("[vout]")
     }
-    if g.has_audio {
+    if g.has_audio && ext != "gif" {
         args.push("-map")
         args.push("[aout]")
     }
@@ -141,18 +141,22 @@ pub fn t_get_status(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs,
             return jobj(base)
         }
     }
-    let pr = progress_of(j.progress, j.dur)
+    // Ask whether ffmpeg is alive FIRST. Asking takes a moment, and reading the progress file before
+    // it could see an old file for a process that had just finished (a false "failed").
     let running = alive(j.pid)
-    let state = if running { "running" } else if j.cancelled { "cancelled" } else if pr.1 { "done" } else { "failed" }
+    let pr = progress_of(j.progress, j.dur)
+    let log_text = std.sys.Fs.read_text(j.log) catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    // ffmpeg writes "progress=end" even when it fails, so an error in its log wins over it.
+    let errored = !log_text.trim().is_empty()
+    let state = if running { "running" } else if j.cancelled { "cancelled" } else if errored { "failed" } else if pr.1 { "done" } else { "failed" }
     base.push(("state", jq(state)))
-    base.push(("progress", jn(if pr.1 { 1.0 } else { pr.0 })))
+    base.push(("progress", jn(if state == "done" { 1.0 } else { pr.0 })))
     base.push(("output", jq(j.out.clone())))
     if state == "failed" {
-        let t = std.sys.Fs.read_text(j.log) catch {
-            std.sys.IoError { .. } => ""
-            std.Malformed { .. } => ""
-        }
-        base.push(("error", jq(if t.trim().is_empty() { "ffmpeg stopped without finishing" } else { t.trim() })))
+        base.push(("error", jq(if errored { log_text.trim() } else { "ffmpeg stopped without finishing" })))
     }
     let _a = a
     jobj(base)
