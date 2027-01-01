@@ -211,7 +211,7 @@ priv fn top_bar(a: App, mut v: ui.View<Msg>) {
         v.space()
         v.text("info", "${a.e.p.w}×${a.e.p.h}  ${jn(a.e.p.fps())} fps", muted)
         pbtn(mut v, "undo", "Undo", Msg.Undo, false)
-        pbtn(mut v, "export", if a.busy { "Exporting…" } else { "Export" }, Msg.Export, true)
+        pbtn(mut v, "export", if a.busy { "Exporting ${std.f32.round(a.progress * 100.0).to_i64()}%" } else { "Export" }, Msg.Export, true)
         pbtn(mut v, "redo", "Redo", Msg.Redo, false)
     }
 }
@@ -416,7 +416,7 @@ priv fn library(a: App, mut v: ui.View<Msg>) {
         } else {
             panel_title(mut v, "et", "EXPORT")
             ui.kit.field(mut v, "exp", "File to write (mp4, mov, webm, gif, mp3, wav)", a.export_f, .Dark, { move c => Msg.ExportPath { c } })
-            pbtn(mut v, "exp_go", if a.busy { "Exporting…" } else { "Export" }, Msg.Export, true)
+            pbtn(mut v, "exp_go", if a.busy { "Exporting ${std.f32.round(a.progress * 100.0).to_i64()}%" } else { "Export" }, Msg.Export, true)
             if a.busy {
                 ui.kit.progress_bar(mut v, "expbar", a.progress, 0.0, .Dark)
                 pbtn(mut v, "expcancel", "Cancel export", Msg.CancelExport, false)
@@ -917,6 +917,7 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 let state = js(v, "state") ?? ""
                 a.progress = (jf(v, "progress") ?? 0.0).to_f32()
                 if state == "running" {
+                    a.note = "Exporting ${std.f32.round(a.progress * 100.0).to_i64()}%"
                     cmds.after(std.time.millis(700), Msg.Poll)
                 } else {
                     a.busy = false

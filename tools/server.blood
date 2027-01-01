@@ -5,7 +5,7 @@
 namespace snip
 
 /// The build's version.
-pub const VERSION: str = "0.3.2"
+pub const VERSION: str = "0.3.3"
 
 /// What the AI is told when it connects.
 pub const GUIDE: str = "Snip is a video editor. Times are seconds. Start with get_project. Import files by full path (video and sound files need their duration passed in info), place them with add_clip, and use edit_batch for several edits so they become one undo step. Video tracks later in the list cover earlier ones. Do not overwrite files or discard unsaved work without asking the person."

@@ -151,7 +151,7 @@ pub fn t_export(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std
     } else if ext == "gif" {
         add_all(mut args, ["-loop", "0"])
     } else {
-        add_all(mut args, ["-c:v", "libx264", "-preset", "medium", "-crf", crf.clone(), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
+        add_all(mut args, ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf.clone(), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
     }
     args.push(out.clone())
     let pid = launch(args, log.clone()) ?? { fail no("Could not start ffmpeg") }
