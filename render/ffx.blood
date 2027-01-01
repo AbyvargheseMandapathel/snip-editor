@@ -162,6 +162,16 @@ pub fn find_beats(path: str, from: f64, to: f64, sens: f64) -> Vec<f64> needs { 
     let span: u64 = 20
     let last = -10.0
     let k = std.f64.clamp(sens, 0.05, 1.0)
+    // The first window has no earlier one to compare with, so compare it with the ones after it.
+    // A steady sound equals its neighbours and is not marked; a hit followed by quiet is.
+    let hi = if n > span + 1 { span + 1 } else { n }
+    let after_sum = 0.0
+    for j in 1..hi { after_sum += levels[j] }
+    let after_avg = after_sum / (hi - 1).to_f64()
+    if levels[0] > after_avg * (1.0 + 1.6 * (1.05 - k)) && levels[0] > 0.01 {
+        out.push(times[0] + from)
+        last = times[0]
+    }
     for i in 1..n {
         let lo = if i > span { i - span } else { 0 }
         let sum = 0.0

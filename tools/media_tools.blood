@@ -433,7 +433,7 @@ pub fn render_raw(e: Engine, t: f64, w: u32) -> Option<RawFrame> needs { std.sys
 
 /// Paths of the files copied in Explorer (the clipboard's file list).
 pub fn clipboard_files() -> Vec<str> needs { std.sys.Process } {
-    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Format FileDropList | ForEach-Object { $$_.FullName }"])
+    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Format FileDropList | ForEach-Object { $$_.FullName }"])
     let out: Vec<str> = []
     if r.code != 0 { return out }
     let lines = r.out.lines()

@@ -230,7 +230,7 @@ Snip is young. Please read this before you rely on it.
 **Verified**
 
 - Export: every filter, effect, transition, blend mode, mask and title animation was exported on its own, and 12 random combinations plus one project using most features at once were exported and checked. A blend mode on a rotated clip, a GIF export with sound, and `get_status` reporting the wrong state were found this way and fixed. Each output was checked by ffprobe for length and streams, but not inspected frame by frame. A project with many effects is slow: the large test project took about 90 seconds to export 6 seconds of video.
-- `mark_beats`, `detect_scenes`, `remove_silence` and `reverse_clip` gave correct results on generated test media (known beats, colour cuts, a silent gap, a reversed colour sequence). Real footage is untested. `mark_beats` misses a beat at exactly 0 seconds.
+- `mark_beats`, `detect_scenes`, `remove_silence` and `reverse_clip` gave correct results on generated test media (known beats, colour cuts, a silent gap, a reversed colour sequence). Real footage is untested. A beat at exactly 0 seconds is found, and a steady tone gets no markers.
 - The sound pipeline behind Space produces audio (its level was measured) and plays through `ffplay` without errors.
 
 **Not verified**
@@ -238,7 +238,7 @@ Snip is young. Please read this before you rely on it.
 - I could not hear the sound on Space, so playback on a real speaker is unconfirmed.
 - The 8 render tests in `tests/render_tests.blood` have not been run: `blood test` crashed the compiler with an out-of-memory error. The build passes. The other 29 tests were not confirmed in this run either.
 - Nothing tests the window.
-- `Ctrl+V` import of files copied in Explorer is untested on many setups.
+- `Ctrl+V` import: the clipboard command was tested with normal paths, paths with spaces, non-English file names and an empty clipboard. Pressing Ctrl+V inside the window was not tested, and files copied from places other than Explorer were not tried.
 
 **Export does not always match the preview**
 
