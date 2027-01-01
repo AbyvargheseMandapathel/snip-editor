@@ -4,7 +4,7 @@
 # job installs a pinned Blood release, checks out the Blood sources at the same tag, drops this
 # package into apps/snip and builds it there.
 #
-# Release:  git tag v0.2.1 && git push origin v0.2.1
+# Release:  git tag v0.3.0 && git push origin v0.3.0
 # Try it:   Actions tab > release > Run workflow (builds and uploads an artifact, no release)
 name: release
 

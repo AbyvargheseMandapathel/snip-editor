@@ -9,7 +9,7 @@ pub const HELP: str = "usage: snip            open the editor
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "--mcp" { return serve() }
-    if args.len() == 0 { return provide { ui.WindowHost } { run_window() } }
+    if args.len() == 0 { return provide { ui.WindowHost, DropSys } { run_window() } }
     if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
         let _ = std.sys.Stdio.write_out(std.bytes.of_str("snip $VERSION\n")) catch { std.sys.IoError { .. } => () }
         return 0

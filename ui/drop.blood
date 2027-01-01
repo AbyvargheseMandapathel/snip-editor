@@ -1,0 +1,30 @@
+/// Files dragged from Explorer onto the window. The UI toolkit has no drop event, so `drop.c` hooks
+/// the window and queues the paths; this side reads them.
+namespace snip
+
+extern service DropSys {
+    fn install() -> i32 = "snip_drop_install"
+    fn take(mut buf: [u8]) -> u64 = "snip_drop_take"
+}
+
+/// Starts accepting dropped files. Call once, before the window opens.
+pub fn drop_install() needs { DropSys } {
+    let _r = DropSys.install()
+}
+
+/// The paths dropped since the last call (forward slashes), or none.
+pub fn drop_take() -> Vec<str> needs { DropSys } {
+    let out: Vec<str> = []
+    let b = std.bytes.Bytes.zeroed(16384)
+    let view = b.slice_mut(0, 16384)
+    let n = DropSys.take(mut view)
+    if n > 0 {
+        let text = b.to_str_range(0, n) catch { std.Malformed { .. } => "" }
+        let lines = text.lines()
+        for i in 0..lines.len() {
+            let t = lines[i].trim()
+            if t.len() > 0 { out.push(t.replace("\\", "/")) }
+        }
+    }
+    out
+}
