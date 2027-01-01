@@ -59,7 +59,9 @@ priv fn spawn_bg_raw(prog: str, args: Vec<str>, raw: str, log: str) -> Option<u6
         stderr: if log.len() == 0 { std.sys.Stream.Null } else { std.sys.Stream.File { path: log.clone(), append: false } },
         own_group: false,
         reset_sigpipe: true,
-        detached: true,
+        // Not "detached": on Windows a detached console program (cmd, ffmpeg, ffplay) is given a
+        // visible terminal window of its own, and it sits on top of the editor.
+        detached: false,
     }
     let c = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return .None }
     match std.sys.IoChild.detach(move c) {

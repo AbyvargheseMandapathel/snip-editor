@@ -31,9 +31,11 @@ pub enum Msg {
     ImportPath { c: ui.FieldChange }
     ExportPath { c: ui.FieldChange }
     Live
-    Drag { id: u64, mode: u8, kind: u8, dx: f32, rel: f32, rw: f32 }
+    Drag { id: u64, mode: u8, kind: u8, dx: f32, y: f32, rel: f32, rw: f32 }
     AddMedia { id: u64 }
     LTab { i: u64 }
+    Mem
+    RamDrag { kind: u8, dx: f32, dy: f32 }
     Thumbs
     ApplyFilter { i: u64 }
     ApplyEffect { i: u64 }
@@ -64,6 +66,13 @@ pub struct App {
     pub live_on: bool
     pub drag: Option<DragSt>
     pub lib_drag: Option<u64>
+    /// The memory box: MB in use, its distance from the window's right and bottom edges, and where
+    /// those were when a drag began.
+    pub ram_mb: u64
+    pub ram_r: f32
+    pub ram_b: f32
+    pub ram_r0: f32
+    pub ram_b0: f32
     pub ltab: u64
     pub thumbs: Vec<Thumb>
     pub frame: ui.ImageId
@@ -94,7 +103,7 @@ priv fn default_export() -> str needs { std.sys.Env } {
 }
 
 pub fn app_new() -> App needs { std.sys.Env } {
-    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0, pv_cur: .None, pv_nxt: .None, pv_seq: 0, buffering: false, buf_t0: 0, pv_shown: -1 }
+    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ram_mb: 0, ram_r: 16.0, ram_b: 16.0, ram_r0: 16.0, ram_b0: 16.0, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0, pv_cur: .None, pv_nxt: .None, pv_seq: 0, buffering: false, buf_t0: 0, pv_shown: -1 }
 }
 
 // ---------------------------------------------------------------- palette
@@ -155,19 +164,23 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Step { frames: -1 })
     v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Step { frames: 1 })
     v.key(ui.KeyIn.Delete, ui.Mods {}, Msg.Delete)
-    v.key(ui.KeyIn.Char { ch: 118 }, ui.Mods { ctrl: true }, Msg.PasteFiles)
+    // On Windows the toolkit reports the Ctrl key as `cmd` (and the Windows key as `ctrl`).
+    v.key(ui.KeyIn.Char { ch: 118 }, ui.Mods { cmd: true }, Msg.PasteFiles)
     v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods {}, Msg.Split)
-    v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods { ctrl: true }, Msg.Undo)
-    v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods { ctrl: true }, Msg.Redo)
-    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
-        top_bar(a, mut v)
-        v.row("mid", ui.Box { h: .Fixed { pt: 322.0 }, gap: 1.0 }) { mut v =>
-            library(a, mut v)
-            preview(a, mut v)
-            inspector(a, mut v)
+    v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods { cmd: true }, Msg.Undo)
+    v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods { cmd: true }, Msg.Redo)
+    v.stack("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
+            top_bar(a, mut v)
+            v.row("mid", ui.Box { h: .Fixed { pt: 322.0 }, gap: 1.0 }) { mut v =>
+                library(a, mut v)
+                preview(a, mut v)
+                inspector(a, mut v)
+            }
+            transport(a, mut v)
+            timeline(a, mut v)
         }
-        transport(a, mut v)
-        timeline(a, mut v)
+        ram_box(a, mut v)
     }
     if !a.live_on {
         v.on_input({ move ev => if ev.kind is .Move { ui.Reply.Send(Msg.Boot) } else { ui.Reply.Pass } })
@@ -312,6 +325,40 @@ priv fn lib_trans_names() -> Vec<str> {
 }
 
 /// The row of library tabs. Short labels and a small font keep all six on one line.
+/// The small memory box in the corner. It is placed by its distance from the bottom-right corner,
+/// so it stays in that corner when the window is resized, and it can be dragged anywhere.
+priv fn ram_box(a: App, mut v: ui.View<Msg>) {
+    let edge = ui.Insets { left: 0.0, top: 0.0, right: a.ram_r, bottom: a.ram_b, specified: true }
+    let holder = v.style(ui.Style { pad: edge })
+    let box = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(22, 24, 30, 0.94)), radius: 8.0, border_w: 1.0, border: .Some(LINE()),
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+    })
+    let label = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+    let value = v.style(ui.Style { color: .Some(ACCENT()), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    v.col("ramhold", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: holder }) { mut v =>
+        v.stack("ramcard", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 46.0 } }) { mut v =>
+            // The face has the padding; the clear drag handle is a sibling, so it covers the whole card.
+            v.col("ramtxt", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 46.0 }, gap: 0.0, style: box }) { mut v =>
+                v.text("ramlbl", "RAM  (drag me)", label)
+                v.text("ramval", if a.ram_mb == 0 { "…" } else { "${a.ram_mb} MB" }, value)
+            }
+            v.button_box("ramdrag", "", .Fixed { pt: 96.0 }, .Fixed { pt: 46.0 }, v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.06)), radius: 8.0 }), Msg.Step { frames: 0 })
+            v.on_drag({ ev => ram_drag_msg(ev) })
+        }
+    }
+}
+
+priv fn ram_drag_msg(ev: ui.DragEvent) -> Option<Msg> {
+    let kind: u8 = match ev.kind {
+        ui.DragKind.Start => 0
+        ui.DragKind.Move => 1
+        ui.DragKind.End => 2
+        ui.DragKind.Cancel => 3
+    }
+    .Some(Msg.RamDrag { kind, dx: ev.x - ev.start_x, dy: ev.y - ev.start_y })
+}
+
 priv fn lib_tabs(a: App, mut v: ui.View<Msg>) {
     let labels: Vec<str> = ["Media", "FX", "Filters", "Trans", "Layers", "Export"]
     let row = v.style(ui.Style { bg: .Some(c(0x0c0d10)), radius: 8.0, pad: ui.Insets.all(3.0) })
@@ -687,8 +734,11 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         }
         .Delete => {
             if a.sel is .Some(id) {
-                let r = tc(mut a, "delete_clips", "{\"ids\":[$id]}")
+                // Leave the gap: closing it would pull every later clip on the track, and with
+                // layers that silently moves titles and colours to other times.
+                let r = tc(mut a, "delete_clips", "{\"ids\":[$id],\"close_gap\":false}")
                 if r.ok { a.sel = .None }
+                a.note = if r.ok { "" } else { r.text.clone() }
             }
         }
         .AddTitle => add_tool(mut a, "add_title", "{\"text\":\"Your title\",\"start\":$at,\"duration\":3,\"style\":{\"preset\":\"Headline\"}}")
@@ -703,6 +753,7 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             if !a.live_on {
                 a.live_on = true
                 cmds.send(Msg.Live)
+                cmds.send(Msg.Mem)
             }
         }
         .Live => {
@@ -755,7 +806,8 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 a.buf_t0 = now_ms()
                 if !a.buffering {
                     a.audio = play_start(a.e, p.secs(a.head)) ?? 0
-                    a.play_ms0 = now_ms()
+                    // The sound takes a moment to start (two programs), so the picture waits that long too.
+                    a.play_ms0 = now_ms() + 300
                     a.play_head0 = a.head
                 }
                 cmds.after(std.time.millis(16), Msg.Tick)
@@ -776,14 +828,14 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                     if ready || now_ms() - a.buf_t0 > 5000 {
                         a.buffering = false
                         a.audio = play_start(a.e, p.secs(a.head)) ?? 0
-                        a.play_ms0 = now_ms()
+                        a.play_ms0 = now_ms() + 300
                         a.play_head0 = a.head
                     }
                     cmds.after(std.time.millis(16), Msg.Tick)
                     return move cmds
                 }
                 // The playhead follows the clock, so drawing a slow frame skips frames instead of slowing playback.
-                let elapsed = (now_ms() - a.play_ms0).to_f64() / 1000.0
+                let elapsed = std.f64.max((now_ms() - a.play_ms0).to_f64() / 1000.0, 0.0)
                 a.head = a.play_head0 + std.f64.round(elapsed * fps).to_i64()
                 if a.head >= p.len() {
                     a.head = 0
@@ -871,6 +923,20 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             }
         }
         .LTab { i } => a.ltab = i
+        .Mem => {
+            a.ram_mb = mem_mb()
+            cmds.after(std.time.millis(1000), Msg.Mem)
+        }
+        .RamDrag { kind, dx, dy } => {
+            if kind == 0 {
+                a.ram_r0 = a.ram_r
+                a.ram_b0 = a.ram_b
+            } else if kind == 1 || kind == 2 {
+                // Moving the pointer right or down moves the box away from the right and bottom edges.
+                a.ram_r = std.f32.max(a.ram_r0 - dx, 0.0)
+                a.ram_b = std.f32.max(a.ram_b0 - dy, 0.0)
+            }
+        }
         .Thumbs => ()
         .ApplyFilter { i } => apply_to_selected(mut a, "apply_look", "\"name\":${jq(filters()[i].name.clone())}")
         .ApplyEffect { i } => apply_to_selected(mut a, "apply_look", "\"name\":${jq(effects()[i].name.clone())}")
@@ -904,25 +970,47 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 }
             }
         }
-        .Drag { id, mode, kind, dx, rel, rw } => {
+        .Drag { id, mode, kind, dx, y, rel, rw } => {
             if kind == 0 {
                 a.drag = .Some(DragSt { id, mode, dx: 0.0 })
                 a.sel = .Some(id)
             } else if kind == 1 {
-                if a.drag is .Some(d) { a.drag = .Some(DragSt { id: d.id, mode: d.mode, dx }) }
+                if a.drag is .Some(d) {
+                    a.drag = .Some(DragSt { id: d.id, mode: d.mode, dx })
+                    if d.mode == 0 {
+                        // Say where the clip will land when it is let go on another row.
+                        let here = track_of(a, id)
+                        a.note = match track_at(a, y) {
+                            .Some(t) => if here is .Some(h) && h != t { "Release to move to ${p.tracks[t].name}" } else { "" }
+                            .None => ""
+                        }
+                    }
+                }
             } else {
                 let act = a.drag is .Some(d) && d.id == id && kind == 2
                 a.drag = .None
                 let big = dx > 3.0 || dx < -3.0
-                if act && big {
+                // A clip let go over another track's row moves to that track (its layer).
+                let to_track: Option<u64> = if mode == 0 {
+                    match (track_at(a, y), track_of(a, id)) {
+                        (.Some(t), .Some(h)) => if t != h { .Some(t) } else { .None }
+                        _ => .None
+                    }
+                } else { .None }
+                if act && (big || to_track is .Some(_)) {
                     if p.clip(id) is .Some(cl) {
                         let df = drag_frames(a, dx)
                         let r = if mode == 0 {
-                            let ns = std.num.max(cl.start + df, 0)
+                            // A straight up-or-down move keeps the clip's time exactly.
+                            let ns = if big { std.num.max(cl.start + df, 0) } else { cl.start }
                             let s1 = snap_to(a, ns, id)
                             let s2 = snap_to(a, ns + cl.len, id) - cl.len
-                            let pick = if s1 != ns { s1 } else if s2 != ns { std.num.max(s2, 0) } else { ns }
-                            tc(mut a, "update_clips", "{\"ids\":[$id],\"start\":${jn(p.secs(pick))}}")
+                            let pick = if !big { cl.start } else if s1 != ns { s1 } else if s2 != ns { std.num.max(s2, 0) } else { ns }
+                            let on_track = match to_track {
+                                .Some(t) => ",\"track_id\":${p.tracks[t].id}"
+                                .None => ""
+                            }
+                            tc(mut a, "update_clips", "{\"ids\":[$id],\"start\":${jn(p.secs(pick))}$on_track}")
                         } else if mode == 1 {
                             let ns = snap_to(a, std.num.min(std.num.max(cl.start + df, 0), cl.end() - 1), id)
                             tc(mut a, "trim_clip", "{\"id\":$id,\"start\":${jn(p.secs(ns))}}")
@@ -1071,6 +1159,8 @@ pub fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, st
     drop_install()
     let sh = ui.Window.open(1180.0, 660.0, "Snip", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
+    // Below this width the panels and the tools row overlap, so the window cannot be made smaller.
+    let _min = sh.set_min_size(1160.0, 640.0)
     defer sh.close()
     defer live_close()
     let scene = ui.Scene.new<Msg>(1180.0, 660.0)
@@ -1201,6 +1291,35 @@ priv const TL_ROWS_TOP: f32 = 432.0
 priv const TL_ROW_STEP: f32 = 42.0
 priv const TL_LABEL_W: f32 = 96.0
 
+/// The track (index) whose row is under a pointer height, if any. Video tracks are drawn top-down
+/// from the highest, then the sound tracks.
+priv fn track_at(a: App, yp: f32) -> Option<u64> {
+    let p = a.e.p
+    if yp < TL_ROWS_TOP { return .None }
+    let row = std.f32.floor((yp - TL_ROWS_TOP) / TL_ROW_STEP).to_u64()
+    let order: Vec<u64> = []
+    let n = p.tracks.len()
+    for r in 0..n {
+        let t = n - 1 - r
+        if p.tracks[t].kind == TrackKind.Video { order.push(t) }
+    }
+    for t in 0..n {
+        if p.tracks[t].kind == TrackKind.Audio { order.push(t) }
+    }
+    if row >= order.len() { return .None }
+    .Some(order[row])
+}
+
+/// The index of the track a clip is on.
+priv fn track_of(a: App, id: u64) -> Option<u64> {
+    for t in 0..a.e.p.tracks.len() {
+        for i in 0..a.e.p.tracks[t].clips.len() {
+            if a.e.p.tracks[t].clips[i].id == id { return .Some(t) }
+        }
+    }
+    .None
+}
+
 /// The track (index) and frame under a pointer position, if it is over a track row.
 priv fn lib_target(a: App, x: f32, y: f32, rw: f32) -> Option<(u64, i64)> {
     let p = a.e.p
@@ -1234,7 +1353,7 @@ priv fn drag_msg(id: u64, _mode: u8, ev: ui.DragEvent) -> Option<Msg> {
         ui.DragKind.End => 2
         ui.DragKind.Cancel => 3
     }
-    .Some(Msg.Drag { id, mode, kind, dx: ev.x - ev.start_x, rel, rw: ev.rect.w })
+    .Some(Msg.Drag { id, mode, kind, dx: ev.x - ev.start_x, y: ev.y, rel, rw: ev.rect.w })
 }
 
 /// Nearest clip edge or the playhead, when within about 8 pixels.

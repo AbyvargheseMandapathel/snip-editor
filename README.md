@@ -63,6 +63,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 | **Library tabs** (left) | **Media**: every imported file is a picture card with its name, type and length. Drag files in from Explorer, press *Import*, or copy files and press **Ctrl+V**. **FX**, **Filters** and **Trans**: pick one to apply it to the selected clip. **Layers**: Title, Colour, Gradient and Adjustment layer (an adjustment layer applies its settings to everything below it). **Export**: the file to write and the Export button. |
 | **Monitor** (centre) | Play, previous and next frame, and the time under the picture. The real picture, drawn by ffmpeg. While the timeline plays, one ffmpeg draws the next few seconds ahead of the playhead, so the picture keeps the project frame rate (30 frames a second for a 30 fps project). Playback waits about a second at the start to fill that buffer, and the playhead follows the clock, so the sound stays in step. |
 | **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *FX*, *Key* (green screen and masks) and *Sound*. Every number has `-` and `+` steps and a reset button. |
+| **RAM box** (bottom right) | Shows how much memory Snip is using right now, updated every second. Drag it anywhere. |
 | **Tools row** | Split, Move, Trim in and out, Delete, and timeline zoom. |
 | **Timeline** | Video tracks (V1, V2, ...) and sound tracks (A1, A2, ...). Each track can be hidden, muted or locked. Tracks higher in the list cover the ones below. |
 
@@ -70,6 +71,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 
 - **Drag a picture card onto a track** to place it at that point. The top bar tells you the track and time while you drag. If the spot is taken, Snip first looks for free room, and only then pushes later clips along.
 - Press **+** on a card to add the file at the playhead.
+- Drag a clip sideways to move it in time, and **up or down to another track**. Higher tracks cover lower ones, so this is how you arrange layers. The top bar tells you where it will land.
 - Drag a clip to move it.
 - Drag the left or right end of a clip to trim it.
 - Clip edges and the playhead snap to each other.
@@ -81,7 +83,7 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 | `Space` | Play / pause (plays the timeline's sound through `ffplay`) |
 | `Left` / `Right` | Step one frame |
 | `S` | Split at the playhead |
-| `Delete` | Remove the selected clip |
+| `Delete` | Remove the selected clip (later clips stay where they are) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+V` | Import files you copied in Explorer |
 

@@ -9,6 +9,7 @@
 #define _UNICODE
 #include <windows.h>
 #include <shellapi.h>
+#include <psapi.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -118,4 +119,11 @@ size_t snip_drop_take(uint8_t *buf, size_t len) {
     }
     LeaveCriticalSection(&g_lock);
     return take;
+}
+
+// Memory this program holds in RAM right now (its working set), in bytes.
+uint64_t snip_mem_bytes(void) {
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
+    return (uint64_t)pmc.WorkingSetSize;
 }

@@ -1,7 +1,7 @@
 /// `snip`: a video editor's document, scene and AI tool layer, served over MCP (`snip.main`).
 Package {
     name: "snip"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     entry: "snip.main"
     deps: [
@@ -12,10 +12,10 @@ Package {
         Dep { name: "mcp.stdio", caps: [.Stdio] }
     ]
     ffi: Ffi {
-        symbols: ["snip_drop_*"]
+        symbols: ["snip_drop_*", "snip_mem_*"]
         windows: Link {
             c_sources: ["drop.c"]
-            libs: ["user32", "shell32"]
+            libs: ["user32", "shell32", "psapi"]
         }
     }
 }

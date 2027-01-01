@@ -5,6 +5,7 @@ namespace snip
 extern service DropSys {
     fn install() -> i32 = "snip_drop_install"
     fn take(mut buf: [u8]) -> u64 = "snip_drop_take"
+    fn mem_bytes() -> u64 = "snip_mem_bytes"
 }
 
 /// Starts accepting dropped files. Call once, before the window opens.
@@ -27,4 +28,9 @@ pub fn drop_take() -> Vec<str> needs { DropSys } {
         }
     }
     out
+}
+
+/// Memory Snip holds in RAM right now, in megabytes.
+pub fn mem_mb() -> u64 needs { DropSys } {
+    (DropSys.mem_bytes() + 524288) / 1048576
 }
