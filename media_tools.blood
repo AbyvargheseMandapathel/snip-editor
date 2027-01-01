@@ -398,3 +398,44 @@ pub fn play_start(e: Engine, from: f64) -> Option<u64> needs { std.sys.Fs, std.s
 pub fn play_stop(pid: u64) needs { std.sys.Process } {
     let _r = run_prog("taskkill", ["/PID", "${pid}", "/T", "/F"])
 }
+
+/// One picture of the timeline as raw RGBA bytes.
+pub struct RawFrame {
+    pub rgba: Vec<u8>
+    pub w: u64
+    pub h: u64
+}
+
+/// Draws the timeline at `t` seconds, `w` pixels wide, for showing in the window.
+pub fn render_raw(e: Engine, t: f64, w: u32) -> Option<RawFrame> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let fps = e.p.fps()
+    let tmp = temp_dir()
+    let g = build_graph(e.p, t, t + 3.0 / fps, 4, w, "${tmp}/snip_win")
+    let gp = "${tmp}/snip_win_graph.txt"
+    let out = "${tmp}/snip_win.rgba"
+    std.sys.Fs.write_atomic(gp, g.script) catch { std.sys.IoError { .. } => return .None }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error"]
+    for i in 0..g.inputs.len() { args.push(g.inputs[i].clone()) }
+    add_all(mut args, ["-/filter_complex", gp.clone(), "-map", "[vout]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba"])
+    args.push(out.clone())
+    let r = run_prog("ffmpeg", args)
+    if r.code != 0 { return .None }
+    let bytes = std.sys.Fs.read(out) catch { std.sys.IoError { .. } => return .None }
+    let total = bytes.len()
+    let ww = w.to_u64()
+    if total == 0 || total % (ww * 4) != 0 { return .None }
+    .Some(RawFrame { rgba: bytes, w: ww, h: total / (ww * 4) })
+}
+
+/// Paths of the files copied in Explorer (the clipboard's file list).
+pub fn clipboard_files() -> Vec<str> needs { std.sys.Process } {
+    let r = run_prog("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Format FileDropList | ForEach-Object { $$_.FullName }"])
+    let out: Vec<str> = []
+    if r.code != 0 { return out }
+    let lines = r.out.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+    out
+}

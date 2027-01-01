@@ -29,8 +29,6 @@ Needs `ffmpeg` and `ffprobe` on PATH for probing, preview frames, export, silenc
 
 Live link: while the window is open (and the mouse has moved over it once), `snip --mcp` sends every tool call to the window, so an AI edits the project you are looking at. Space plays the timeline sound through ffplay.
 
-Not yet included: in-window video frames (use `preview_frame`), dragging clips with the mouse (use the Move and Trim buttons).
+Editing: drag a clip to move it, drag its left or right end to trim it (edges and the playhead snap). Ctrl+V imports files copied in Explorer. The preview shows the real picture, drawn by ffmpeg a moment after you stop.
 
-## Building
-
-Snip is a Blood package. It builds inside a checkout of the Blood repository: place this folder at `apps/snip` (the workspace picks it up), then run `blood build . -o snip.exe` from it.
+Not included: dropping files from Explorer onto the window (the UI toolkit has no drop event yet; copy the files and press Ctrl+V instead).

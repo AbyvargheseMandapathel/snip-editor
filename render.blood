@@ -679,7 +679,7 @@ pub fn build_graph(p: Project, w0: f64, w1: f64, mode: u8, out_w: u32, work: str
             if !(t.hidden) {
                 cur = layer(mut g, p, c, cur, ci, ix, w0, w1, work)
             }
-            if wants_audio && mode != 3 {
+            if wants_audio && mode != 3 && mode != 4 {
                 if ix is .Some(i) {
                     if sound(mut g, p, t, c, i, w0, w1) is .Some(a) { sounds.push(a) }
                 }
@@ -698,6 +698,7 @@ pub fn build_graph(p: Project, w0: f64, w1: f64, mode: u8, out_w: u32, work: str
         1 => "${script}[${cur}]nullsink"
         2 => "${script}[${cur}]${sz}fps=12,split[gx][gy];[gx]palettegen[gp];[gy][gp]paletteuse[vout]"
         3 => "${script}[${cur}]${sz}format=rgb24[vout]"
+        4 => "${script}[${cur}]${sz}format=rgba[vout]"
         _ => "${script}[${cur}]${sz}format=yuv420p[vout]"
     }
     Graph { inputs, script, dur, has_audio, notes: g.notes.clone() }
