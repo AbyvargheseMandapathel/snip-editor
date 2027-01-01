@@ -8,7 +8,7 @@ priv fn root() -> str needs { std.sys.Env } {
     "${t}/snip-live"
 }
 
-priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
 
 priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text(path) catch {

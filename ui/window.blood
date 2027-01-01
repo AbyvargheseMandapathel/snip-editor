@@ -75,6 +75,9 @@ pub struct App {
     pub sched_ver: u64
     pub want: bool
     pub progress: f32
+    /// Clock time (ms) and frame where playback started, so the playhead keeps real speed.
+    pub play_ms0: i64
+    pub play_head0: i64
 }
 
 /// A new, empty window state.
@@ -84,7 +87,7 @@ priv fn default_export() -> str needs { std.sys.Env } {
 }
 
 pub fn app_new() -> App needs { std.sys.Env } {
-    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0 }
+    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0 }
 }
 
 // ---------------------------------------------------------------- palette
@@ -378,7 +381,7 @@ priv fn preview(a: App, mut v: ui.View<Msg>) {
     let items = scene_build(p, a.head.to_f64())
     v.col("pv", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: area }) { mut v =>
         v.stack("frame", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: frame }) { mut v =>
-            if !a.frame.is_none() && !a.playing {
+            if !a.frame.is_none() {
                 v.image("pvimg", ui.Size { w: pw, h: ph }, a.frame)
             } else {
             for i in 0..items.len() {
@@ -737,14 +740,18 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 a.audio = 0
             }
             if a.playing {
+                a.play_ms0 = now_ms()
+                a.play_head0 = a.head
                 a.audio = play_start(a.e, p.secs(a.head)) ?? 0
                 cmds.after(std.time.millis(33), Msg.Tick)
             }
         }
         .Tick => {
             if a.playing {
-                let step = std.num.max(std.f64.round(fps * 0.033).to_i64(), 1)
-                a.head += step
+                // The playhead follows the clock, so drawing a slow frame skips frames instead of slowing playback.
+                let elapsed = (now_ms() - a.play_ms0).to_f64() / 1000.0
+                a.head = a.play_head0 + std.f64.round(elapsed * fps).to_i64()
+                a.want = true
                 if a.head >= p.len() {
                     a.head = 0
                     a.playing = false
@@ -943,7 +950,8 @@ priv fn refresh_frame(mut a: App, mut sh: ui.Window) needs { ui.WindowHost, std.
     a.want = false
     a.frame_head = a.head
     a.frame_ver = a.ver
-    if render_raw(a.e, a.e.p.secs(a.head), 640) is .Some(f) {
+    let width: u32 = if a.playing { 426 } else { 640 }
+    if render_raw(a.e, a.e.p.secs(a.head), width) is .Some(f) {
         a.frame = sh.replace_image(a.frame, f.rgba, f.w, f.h)
     }
 }
