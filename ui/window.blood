@@ -35,8 +35,6 @@ pub enum Msg {
     AddMedia { id: u64 }
     LTab { i: u64 }
     ExtractAudio
-    Mem
-    RamDrag { kind: u8, dx: f32, dy: f32 }
     Thumbs
     ApplyFilter { i: u64 }
     ApplyEffect { i: u64 }
@@ -49,6 +47,49 @@ pub enum Msg {
     TrimL { secs: f64 }
     TrimR { secs: f64 }
     Quit
+    /// Picks an export format (an index into `export_formats`).
+    Fmt { i: u64 }
+    /// Picks export quality: 0 low, 1 medium, 2 high.
+    Quality { i: u64 }
+    /// Writes captions (0 SRT, 1 WebVTT), an edit list (2) or the markers (3) next to the export file.
+    SideFile { kind: u64 }
+    Loudness
+    /// Draws a scope of the frame at the playhead (0 waveform, 1 parade, 2 vectorscope, 3 histogram).
+    Scope { kind: u64 }
+    Slip { secs: f64 }
+    Roll { secs: f64 }
+    RippleDelete
+    /// Steps one sound effect of the selected clip: 0 compressor, 1 echo, 2 reverb, 3 tone gain, 4 tone pitch, 5 limiter.
+    Fx { k: u64, dir: i64 }
+    /// Sets a sound effect from its slider: 0 compressor, 1 echo, 2 reverb, 3 tone gain.
+    SetFx { k: u64, v: f32 }
+    /// Sets one setting of the selected clip from its slider.
+    SetParam { p: u64, v: f32 }
+    /// Moves the playhead with the seek slider (a frame number).
+    Scrub { v: f32 }
+    /// Picks the curve channel (0 master, 1 red, 2 green, 3 blue).
+    CurveCh { i: u64 }
+    /// Drags a point of the curve: `fx` picks the point when the press starts, `fy` is its height (0 top).
+    CurveDrag { kind: u8, fx: f32, fy: f32 }
+    CurveReset
+    /// Picks the HSL band (red, yellow, green, cyan, blue, magenta).
+    Band { i: u64 }
+    BandReset
+    /// Sound automation on the selected clip: 0 fade in, 1 fade out, 2 duck under other sound, 3 pan sweep, 4 clear.
+    Auto { k: u64 }
+    /// Cuts between the video clips stacked at the playhead.
+    Multicam { every: f64 }
+    Nest
+    AddMarker
+    ClearMarkers
+    ProjNew
+    ProjOpen
+    ProjSave
+    ProjPath { c: ui.FieldChange }
+    Canvas { w: u32, h: u32 }
+    Rate { fps: f64 }
+    ToStart
+    ToEnd
 }
 
 /// The window's state.
@@ -67,13 +108,6 @@ pub struct App {
     pub live_on: bool
     pub drag: Option<DragSt>
     pub lib_drag: Option<u64>
-    /// The memory box: MB in use, its distance from the window's right and bottom edges, and where
-    /// those were when a drag began.
-    pub ram_mb: u64
-    pub ram_r: f32
-    pub ram_b: f32
-    pub ram_r0: f32
-    pub ram_b0: f32
     pub ltab: u64
     pub thumbs: Vec<Thumb>
     pub frame: ui.ImageId
@@ -95,6 +129,20 @@ pub struct App {
     pub buffering: bool
     pub buf_t0: i64
     pub pv_shown: i64
+    /// Chosen export format (index into `export_formats`) and quality (0 low, 1 medium, 2 high).
+    pub fmt: u64
+    pub qual: u64
+    /// Curve channel and the point being dragged; the HSL band; the project file path field.
+    pub curve_ch: u64
+    pub curve_pt: u64
+    pub band: u64
+    pub proj_f: ui.TextField
+    /// The clip, setting and time of the last slider move: moves within a moment of each other share one undo step.
+    pub co_id: u64
+    pub co_p: u64
+    pub co_ms: i64
+    /// An action waiting for a second press to confirm: 1 new, 2 open, 3 overwrite on save.
+    pub confirm: u64
 }
 
 /// A new, empty window state.
@@ -104,7 +152,31 @@ priv fn default_export() -> str needs { std.sys.Env } {
 }
 
 pub fn app_new() -> App needs { std.sys.Env } {
-    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ram_mb: 0, ram_r: 16.0, ram_b: 16.0, ram_r0: 16.0, ram_b0: 16.0, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0, pv_cur: .None, pv_nxt: .None, pv_seq: 0, buffering: false, buf_t0: 0, pv_shown: -1 }
+    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0, pv_cur: .None, pv_nxt: .None, pv_seq: 0, buffering: false, buf_t0: 0, pv_shown: -1, fmt: 0, qual: 2, curve_ch: 0, curve_pt: 0, band: 0, proj_f: ui.TextField { value: "" }, co_id: 0, co_p: 0, co_ms: 0, confirm: 0 }
+}
+
+/// Export formats offered in the window: label, file extension, video codec ("" for the default).
+priv fn export_formats() -> Vec<(str, str, str)> {
+    [
+        ("MP4 H.264", "mp4", "h264"), ("MP4 H.265", "mp4", "h265"), ("MOV ProRes", "mov", "prores"),
+        ("MOV MJPEG", "mov", "mjpeg"), ("WebM", "webm", ""), ("GIF", "gif", ""),
+        ("PNG frames", "png", ""), ("MP3", "mp3", ""), ("WAV", "wav", ""),
+    ]
+}
+
+/// A path without its extension (and without a frame-number pattern).
+priv fn path_base(path: str) -> str {
+    let s = path.replace("\\", "/")
+    let dot = s.rfind(".") catch { std.NotFound => return s.clone() }
+    let slash: u64 = s.rfind("/") catch { std.NotFound => 0 }
+    let b = if dot > slash { head_to(s, dot) } else { s.clone() }
+    b.strip_suffix("_%05d") catch { std.NotFound => b.clone() }
+}
+
+/// The same path with another extension; a PNG sequence gets a frame-number pattern.
+priv fn path_with(path: str, ext: str) -> str {
+    let b = path_base(path)
+    if ext == "png" { "${b}_%05d.png" } else { "${b}.${ext}" }
 }
 
 // ---------------------------------------------------------------- palette
@@ -170,10 +242,12 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods {}, Msg.Split)
     v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods { cmd: true }, Msg.Undo)
     v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods { cmd: true }, Msg.Redo)
+    v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods { cmd: true }, Msg.ProjSave)
+    v.key(ui.KeyIn.Char { ch: 109 }, ui.Mods {}, Msg.AddMarker)
     v.stack("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
             top_bar(a, mut v)
-            v.row("mid", ui.Box { h: .Fixed { pt: 322.0 }, gap: 1.0 }) { mut v =>
+            v.row("mid", ui.Box { h: .Fixed { pt: MID_H }, gap: 1.0 }) { mut v =>
                 library(a, mut v)
                 preview(a, mut v)
                 inspector(a, mut v)
@@ -181,7 +255,6 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
             transport(a, mut v)
             timeline(a, mut v)
         }
-        ram_box(a, mut v)
     }
     if !a.live_on {
         v.on_input({ move ev => if ev.kind is .Move { ui.Reply.Send(Msg.Boot) } else { ui.Reply.Pass } })
@@ -211,8 +284,9 @@ priv fn top_bar(a: App, mut v: ui.View<Msg>) {
         v.space()
         v.text("info", "${a.e.p.w}×${a.e.p.h}  ${jn(a.e.p.fps())} fps", muted)
         pbtn(mut v, "undo", "Undo", Msg.Undo, false)
-        pbtn(mut v, "export", if a.busy { "Exporting ${std.f32.round(a.progress * 100.0).to_i64()}%" } else { "Export" }, Msg.Export, true)
         pbtn(mut v, "redo", "Redo", Msg.Redo, false)
+        pbtn(mut v, "save", if a.e.dirty { "Save •" } else { "Save" }, Msg.ProjSave, false)
+        pbtn(mut v, "export", if a.busy { "Exporting ${std.f32.round(a.progress * 100.0).to_i64()}%" } else { "Export" }, Msg.Export, true)
     }
 }
 
@@ -325,53 +399,65 @@ priv fn lib_trans_names() -> Vec<str> {
     out
 }
 
-/// The row of library tabs. Short labels and a small font keep all six on one line.
-/// The small memory box in the corner. It is placed by its distance from the bottom-right corner,
-/// so it stays in that corner when the window is resized, and it can be dragged anywhere.
-priv fn ram_box(a: App, mut v: ui.View<Msg>) {
-    let edge = ui.Insets { left: 0.0, top: 0.0, right: a.ram_r, bottom: a.ram_b, specified: true }
-    let holder = v.style(ui.Style { pad: edge })
-    let box = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(22, 24, 30, 0.94)), radius: 8.0, border_w: 1.0, border: .Some(LINE()),
-        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+priv fn format_labels() -> Vec<str> {
+    let f = export_formats()
+    let out: Vec<str> = []
+    for i in 0..f.len() { out.push(f[i].0.clone()) }
+    out
+}
+
+/// A wrapped grid of choices with the current one highlighted. `per_row` chips to a line.
+/// Each chip sends `Fmt` or `Quality`, by the prefix of `key`.
+priv fn choice_chip(mut v: ui.View<Msg>, key: str, label: str, j: u64, on: bool, w: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { ACCENT() } else { PANEL2() }), hover_bg: .Some(if on { c(0xd8ff55) } else { c(0x2a2f3a) }), radius: 6.0,
+        color: .Some(if on { c(0x0a0a0c) } else { TEXT() }), font: ui.Font.sized(11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+        text_align: .Some(ui.TextAlign.Center), pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0, specified: true },
     })
-    let label = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
-    let value = v.style(ui.Style { color: .Some(ACCENT()), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
-    v.col("ramhold", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: holder }) { mut v =>
-        v.stack("ramcard", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 46.0 } }) { mut v =>
-            // The face has the padding; the clear drag handle is a sibling, so it covers the whole card.
-            v.col("ramtxt", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 46.0 }, gap: 0.0, style: box }) { mut v =>
-                v.text("ramlbl", "RAM  (drag me)", label)
-                v.text("ramval", if a.ram_mb == 0 { "…" } else { "${a.ram_mb} MB" }, value)
+    let msg = if key == "fmt" { Msg.Fmt { i: j } } else if key == "cvc" { Msg.CurveCh { i: j } } else { Msg.Quality { i: j } }
+    v.button_box("${key}c${j}", label, .Fixed { pt: w }, .Fixed { pt: 26.0 }, st, msg)
+}
+
+priv fn choice_chips(a: App, mut v: ui.View<Msg>, key: str, labels: Vec<str>, cur: u64, per_row: u64) {
+    let n = labels.len()
+    // One column with a tight gap, so the chips take little height in the fixed-height panel.
+    v.col("${key}grid", ui.Box { gap: 4.0 }) { mut v =>
+        let i: u64 = 0
+        while i < n {
+            v.row("${key}r${i}", ui.Box { gap: 4.0 }) { mut v =>
+                for j in i..std.num.min(i + per_row, n) { choice_chip(mut v, key, labels[j].clone(), j, cur == j, 86.0) }
             }
-            v.button_box("ramdrag", "", .Fixed { pt: 96.0 }, .Fixed { pt: 46.0 }, v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.06)), radius: 8.0 }), Msg.Step { frames: 0 })
-            v.on_drag({ ev => ram_drag_msg(ev) })
+            i += per_row
         }
     }
 }
 
-priv fn ram_drag_msg(ev: ui.DragEvent) -> Option<Msg> {
-    let kind: u8 = match ev.kind {
-        ui.DragKind.Start => 0
-        ui.DragKind.Move => 1
-        ui.DragKind.End => 2
-        ui.DragKind.Cancel => 3
+/// "Quality" and its three choices on one line.
+priv fn quality_row(a: App, mut v: ui.View<Msg>) {
+    let names: Vec<str> = ["Low", "Medium", "High"]
+    v.row("qrow", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.text("ql", "Quality", v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }))
+        for j in 0..3 { choice_chip(mut v, "qual", names[j].clone(), j, a.qual == j, 62.0) }
     }
-    .Some(Msg.RamDrag { kind, dx: ev.x - ev.start_x, dy: ev.y - ev.start_y })
 }
 
 priv fn lib_tabs(a: App, mut v: ui.View<Msg>) {
-    let labels: Vec<str> = ["Media", "FX", "Filters", "Trans", "Layers", "Export"]
+    let labels: Vec<str> = ["Media", "Effects", "Filters", "Trans", "Layers", "Tools", "Export", "Project"]
     let row = v.style(ui.Style { bg: .Some(c(0x0c0d10)), radius: 8.0, pad: ui.Insets.all(3.0) })
-    v.row("ltabs", ui.Box { gap: 2.0, style: row }) { mut v =>
-        for i in 0..labels.len() {
-            let on = a.ltab == i
-            let st = v.style(ui.Style {
-                bg: .Some(if on { PANEL2() } else { c(0x0c0d10) }), hover_bg: .Some(c(0x262a33)), radius: 6.0,
-                color: .Some(if on { ACCENT() } else { TEXT() }), font: ui.Font.sized(11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
-                text_align: .Some(ui.TextAlign.Center), pad: ui.Insets { left: 1.0, top: 0.0, right: 1.0, bottom: 0.0, specified: true },
-            })
-            v.button_box("lt${i}", labels[i].clone(), .Fixed { pt: 42.0 }, .Fixed { pt: 28.0 }, st, Msg.LTab { i })
+    v.col("ltabs", ui.Box { gap: 2.0, style: row }) { mut v =>
+        for r in 0..2 {
+            v.row("ltr${r}", ui.Box { gap: 2.0 }) { mut v =>
+                for k in 0..4 {
+                    let i: u64 = r * 4 + k
+                    let on = a.ltab == i
+                    let st = v.style(ui.Style {
+                        bg: .Some(if on { PANEL2() } else { c(0x0c0d10) }), hover_bg: .Some(c(0x262a33)), radius: 6.0,
+                        color: .Some(if on { ACCENT() } else { TEXT() }), font: ui.Font.sized(11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                        text_align: .Some(ui.TextAlign.Center), pad: ui.Insets { left: 1.0, top: 0.0, right: 1.0, bottom: 0.0, specified: true },
+                    })
+                    v.button_box("lt${i}", labels[i].clone(), .Fixed { pt: 65.0 }, .Fixed { pt: 26.0 }, st, Msg.LTab { i })
+                }
+            }
         }
     }
 }
@@ -413,13 +499,31 @@ priv fn library(a: App, mut v: ui.View<Msg>) {
             pbtn(mut v, "add_colour", "Colour", Msg.AddColour, false)
             pbtn(mut v, "add_grad", "Gradient", Msg.AddGradient, false)
             pbtn(mut v, "add_adj", "Adjustment layer", Msg.AddAdjust, false)
+        } else if a.ltab == 5 {
+            tools_tab(a, mut v)
+        } else if a.ltab == 7 {
+            project_tab(a, mut v)
         } else {
-            panel_title(mut v, "et", "EXPORT")
-            ui.kit.field(mut v, "exp", "File to write (mp4, mov, webm, gif, mp3, wav)", a.export_f, .Dark, { move c => Msg.ExportPath { c } })
+            choice_chips(a, mut v, "fmt", format_labels(), a.fmt, 3)
+            quality_row(a, mut v)
+            ui.kit.field(mut v, "exp", "File to write", a.export_f, .Dark, { move c => Msg.ExportPath { c } })
             pbtn(mut v, "exp_go", if a.busy { "Exporting ${std.f32.round(a.progress * 100.0).to_i64()}%" } else { "Export" }, Msg.Export, true)
             if a.busy {
                 ui.kit.progress_bar(mut v, "expbar", a.progress, 0.0, .Dark)
                 pbtn(mut v, "expcancel", "Cancel export", Msg.CancelExport, false)
+            }
+            panel_title(mut v, "eo", "ALSO WRITE NEXT TO THE FILE")
+            v.row("eo1", ui.Box { gap: 6.0 }) { mut v =>
+                sbtn(mut v, "so0", "Captions .srt", 128.0, Msg.SideFile { kind: 0 })
+                sbtn(mut v, "so1", "Captions .vtt", 128.0, Msg.SideFile { kind: 1 })
+            }
+            v.row("eo2", ui.Box { gap: 6.0 }) { mut v =>
+                sbtn(mut v, "so2", "Edit list .edl", 128.0, Msg.SideFile { kind: 2 })
+                sbtn(mut v, "so3", "Markers .csv", 128.0, Msg.SideFile { kind: 3 })
+            }
+            v.row("eo3", ui.Box { gap: 6.0 }) { mut v =>
+                sbtn(mut v, "so4", "Final Cut .fcpxml", 128.0, Msg.SideFile { kind: 4 })
+                sbtn(mut v, "so5", "OpenTimeline .otio", 128.0, Msg.SideFile { kind: 5 })
             }
         }
         if a.note.len() > 0 { v.text("note", a.note, muted) }
@@ -428,14 +532,17 @@ priv fn library(a: App, mut v: ui.View<Msg>) {
 
 priv fn preview(a: App, mut v: ui.View<Msg>) {
     let p = a.e.p
-    let pw: f32 = 400.0
-    let ph: f32 = pw * p.h.to_f32() / p.w.to_f32()
-    let k: f32 = pw / p.w.to_f32()
+    // The picture is fitted into a 440 x 250 box, so a tall or square project fits too.
+    let fit: f32 = std.f32.min(440.0 / p.w.to_f32(), 250.0 / p.h.to_f32())
+    let pw: f32 = p.w.to_f32() * fit
+    let ph: f32 = p.h.to_f32() * fit
+    let k: f32 = fit
     let frame = v.style(ui.Style { bg: .Some(c(0x000000)), radius: 4.0, clip_children: true, border_w: 1.0, border: .Some(LINE()) })
     let area = v.style(ui.Style { bg: .Some(BG()), pad: ui.Insets.all(12.0) })
     let items = scene_build(p, a.head.to_f64())
-    v.col("pv", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: area }) { mut v =>
-        v.stack("frame", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: frame }) { mut v =>
+    let total = std.num.max(p.len(), 1)
+    v.col("pv", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, style: area }) { mut v =>
+        v.stack("frame", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: frame, align: .Center, justify: .Center }) { mut v =>
             if !a.frame.is_none() {
                 v.image("pvimg", ui.Size { w: pw, h: ph }, a.frame)
             } else {
@@ -449,15 +556,20 @@ priv fn preview(a: App, mut v: ui.View<Msg>) {
                 }
             }
             }
+            if items.len() == 0 {
+                v.text("empty", "Nothing at this time", v.style(ui.Style { color: .Some(MUTED()) }))
+            }
         }
-        let muted = v.style(ui.Style { color: .Some(MUTED()) })
-        v.row("pctl", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        // Seek bar: drag to move the playhead.
+        slider_bar(mut v, "scrub", a.head.to_f64(), 0.0, total.to_f64(), 440.0, 1, 0)
+        v.row("pctl", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            pbtn(mut v, "tostart", "|◀", Msg.ToStart, false)
             pbtn(mut v, "back", "◀", Msg.Step { frames: -1 }, false)
             pbtn(mut v, "play", if a.playing { "Pause" } else { "Play" }, Msg.Play, true)
             pbtn(mut v, "fwd", "▶", Msg.Step { frames: 1 }, false)
-            v.text("tc", "${secs_text(p, a.head)}  /  ${secs_text(p, p.len())}", v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
+            pbtn(mut v, "toend", "▶|", Msg.ToEnd, false)
+            v.text("tc", "${secs_text(p, a.head)}  /  ${secs_text(p, p.len())}", v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
         }
-        if items.len() == 0 { v.text("empty", "Nothing at this time", muted) }
     }
 }
 
@@ -505,9 +617,31 @@ priv fn draw_layer_alpha(mut v: ui.View<Msg>, key: str, l: Layer, k: f32, pw: f3
 
 priv fn group_tabs() -> Vec<(str, Vec<Group>)> {
     [
-        ("Move", [Group.Transform, Group.Crop]), ("Light", [Group.Light]), ("Colour", [Group.Color, Group.Tone]),
-        ("FX", [Group.Effect, Group.Motion]), ("Key", [Group.Key, Group.Mask]), ("Sound", [Group.Audio]),
+        ("Move", [Group.Transform, Group.Crop]), ("Light", [Group.Light]), ("Colour", [Group.Color, Group.Tone]), ("Curves", [Group.Curves]),
+        ("HSL", [Group.Hsl]), ("FX", [Group.Effect, Group.Motion]), ("Key", [Group.Key, Group.Mask]), ("Sound", [Group.Audio]),
     ]
+}
+
+/// The two rows of inspector tabs.
+priv fn insp_tabs(a: App, mut v: ui.View<Msg>) {
+    let tabs = group_tabs()
+    let row = v.style(ui.Style { bg: .Some(c(0x0c0d10)), radius: 8.0, pad: ui.Insets.all(3.0) })
+    v.col("itabs", ui.Box { gap: 2.0, style: row }) { mut v =>
+        for r in 0..2 {
+            v.row("itr${r}", ui.Box { gap: 2.0 }) { mut v =>
+                for k in 0..4 {
+                    let i: u64 = r * 4 + k
+                    let on = a.tab == i
+                    let st = v.style(ui.Style {
+                        bg: .Some(if on { PANEL2() } else { c(0x0c0d10) }), hover_bg: .Some(c(0x262a33)), radius: 6.0,
+                        color: .Some(if on { ACCENT() } else { TEXT() }), font: ui.Font.sized(11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                        text_align: .Some(ui.TextAlign.Center), pad: ui.Insets { left: 1.0, top: 0.0, right: 1.0, bottom: 0.0, specified: true },
+                    })
+                    v.button_box("it${i}", tabs[i].0.clone(), .Fixed { pt: 66.0 }, .Fixed { pt: 26.0 }, st, Msg.Tab { i })
+                }
+            }
+        }
+    }
 }
 
 priv fn inspector(a: App, mut v: ui.View<Msg>) {
@@ -515,62 +649,120 @@ priv fn inspector(a: App, mut v: ui.View<Msg>) {
     let muted = v.style(ui.Style { color: .Some(MUTED()) })
     v.scroll("insp", ui.Box { w: .Fixed { pt: 310.0 }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
         panel_title(mut v, "it", "INSPECTOR")
-        let c = match a.sel {
+        let picked = match a.sel {
             .Some(id) => a.e.p.clip(id)
             .None => Option<Clip>.None
         }
-        match c {
-            .None => v.text("none", "Select a clip on the timeline", muted)
+        match picked {
+            .None => {
+                v.text("none", "Select a clip on the timeline to edit its position, colour, curves, effects and sound.", muted)
+            }
             .Some(cl) => {
-                v.text("cname", cl.name, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+                v.text("cname", short_text(cl.name.clone(), 28), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
                 v.text("ctime", "${jn(a.e.p.secs(cl.start))}s → ${jn(a.e.p.secs(cl.end()))}s   speed ${jn(cl.speed)}×", muted)
-                let tabs = group_tabs()
-                let labels: Vec<str> = []
-                for i in 0..tabs.len() { labels.push(tabs[i].0.clone()) }
-                ui.kit.segments(mut v, "tabs", labels, a.tab, 290.0, .Dark, { i => Msg.Tab { i } })
-                let table = param_table()
-                let groups = tabs[a.tab].1.clone()
-                for i in 0..table.len() {
-                    let info = table[i].clone()
-                    let show = groups.contains(info.group)
-                    if show { param_row(mut v, cl, info) }
+                insp_tabs(a, mut v)
+                if a.tab == 3 {
+                    curves_panel(a, mut v, cl)
+                } else if a.tab == 4 {
+                    hsl_panel(a, mut v, cl)
+                } else {
+                    let tabs = group_tabs()
+                    let table = param_table()
+                    let groups = tabs[a.tab].1.clone()
+                    for i in 0..table.len() {
+                        let info = table[i].clone()
+                        if groups.contains(info.group) { param_row(mut v, cl, info) }
+                    }
                 }
+                if a.tab == 0 { edit_rows(mut v) }
+                if a.tab == 7 { fx_rows(mut v, cl) }
             }
         }
     }
 }
 
-priv fn param_row(mut v: ui.View<Msg>, cl: Clip, info: ParamInfo) {
-    let val = cl.props.get(info.id)
-    let changed = val != info.def
-    let keyed = cl.props.keyed(info.id)
-    let muted = v.style(ui.Style { color: .Some(if changed { ACCENT() } else { MUTED() }) })
-    let small = v.style(ui.Style { bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2e38)), radius: 4.0, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true } })
-    let pid = info.id
-    v.row("pr${pid}", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        v.text("pn${pid}", if keyed { "◆ ${info.name}" } else { info.name.clone() }, v.style(ui.Style { color: .Some(TEXT()) }))
-        v.space()
-        v.button_styled("pm${pid}", "−", small, Msg.Adjust { p: pid, dir: -1 })
-        v.text("pv${pid}", "${fmt_val(val)}${info.unit}", muted)
-        v.button_styled("pp${pid}", "+", small, Msg.Adjust { p: pid, dir: 1 })
-        v.button_styled("pr${pid}x", "↺", small, Msg.Reset { p: pid })
+/// Slip, roll and ripple delete for the selected clip.
+priv fn edit_rows(mut v: ui.View<Msg>) {
+    panel_title(mut v, "edh", "PRECISION EDITS")
+    v.row("ed1", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.text("edt", "Slip", v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+        sbtn(mut v, "sl1", "◀ 0.25s", 62.0, Msg.Slip { secs: -0.25 })
+        sbtn(mut v, "sl2", "0.25s ▶", 62.0, Msg.Slip { secs: 0.25 })
     }
+    v.row("ed3", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.text("edr", "Roll", v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+        sbtn(mut v, "rl1", "◀ 0.25s", 62.0, Msg.Roll { secs: -0.25 })
+        sbtn(mut v, "rl2", "0.25s ▶", 62.0, Msg.Roll { secs: 0.25 })
+    }
+    sbtn(mut v, "rdel", "Ripple delete", 130.0, Msg.RippleDelete)
+}
+
+/// One sound-effect line with a slider: name, slider, value.
+priv fn fx_slider(mut v: ui.View<Msg>, k: u64, name: str, value: f64, lo: f64, hi: f64) {
+    let changed = value != 0.0
+    let nm = v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let num = v.style(ui.Style { color: .Some(if changed { ACCENT() } else { MUTED() }), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Right) })
+    v.row("fx${k}", ui.Box { gap: 4.0, align: .Center, h: .Fixed { pt: 26.0 } }) { mut v =>
+        v.col("fxnb${k}", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v => v.text("fxn${k}", name, nm) }
+        slider_bar(mut v, "fxs${k}", value, lo, hi, 108.0, 2, k)
+        v.col("fxvb${k}", ui.Box { w: .Fixed { pt: 46.0 } }) { mut v => v.text("fxv${k}", jn(std.f64.round(value)), num) }
+    }
+}
+
+/// Compressor, echo, reverb, a tone band and a limiter for the selected clip's sound.
+priv fn fx_rows(mut v: ui.View<Msg>, cl: Clip) {
+    let f = cl.afx
+    panel_title(mut v, "fxt", "SOUND EFFECTS")
+    fx_slider(mut v, 0, "Compressor", f.comp, 0.0, 100.0)
+    fx_slider(mut v, 1, "Echo", f.echo, 0.0, 100.0)
+    fx_slider(mut v, 2, "Reverb", f.reverb, 0.0, 100.0)
+    fx_slider(mut v, 3, "Tone gain dB", f.eq_gain, -18.0, 18.0)
+    let small = v.style(ui.Style { bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2e38)), radius: 4.0, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true } })
+    let lbl = v.style(ui.Style { color: .Some(if f.eq_gain != 0.0 { ACCENT() } else { MUTED() }), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    v.row("fx4", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text("fxn4", "Tone pitch (Hz)", v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+        v.space()
+        v.button_styled("fxm4", "−", small, Msg.Fx { k: 4, dir: -1 })
+        v.text("fxv4", "${std.f64.round(f.eq_freq).to_i64()}", lbl)
+        v.button_styled("fxp4", "+", small, Msg.Fx { k: 4, dir: 1 })
+    }
+    v.row("fx5", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text("fxn5", "Limiter (-1 dB)", v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+        v.space()
+        v.button_styled("fxp5", if f.limiter { "On" } else { "Off" }, if f.limiter { v.style(ui.Style { bg: .Some(ACCENT()), color: .Some(c(0x0a0a0c)), radius: 4.0, pad: ui.Insets { left: 12.0, top: 2.0, right: 12.0, bottom: 2.0, specified: true } }) } else { small }, Msg.Fx { k: 5, dir: 1 })
+    }
+}
+
+priv fn tbtn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2f3a)), radius: 6.0, color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+        pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 4.0, specified: true },
+    })
+    v.button_styled(key, label, st, msg)
+}
+
+priv fn divider(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: v.style(ui.Style { bg: .Some(LINE()) }) })
 }
 
 priv fn transport(a: App, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(PANEL()), pad: ui.Insets { left: 16.0, top: 6.0, right: 16.0, bottom: 6.0, specified: true } })
-    v.row("tr", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: TRANSPORT_H }, style: bar }) { mut v =>
-        pbtn(mut v, "split", "Split (S)", Msg.Split, false)
-        pbtn(mut v, "xaud", "Extract audio", Msg.ExtractAudio, false)
-        pbtn(mut v, "nl", "◀ Move", Msg.Nudge { secs: -0.5 }, false)
-        pbtn(mut v, "nr", "Move ▶", Msg.Nudge { secs: 0.5 }, false)
-        pbtn(mut v, "tl1", "Trim in −", Msg.TrimL { secs: -0.25 }, false)
-        pbtn(mut v, "tl2", "Trim in +", Msg.TrimL { secs: 0.25 }, false)
-        pbtn(mut v, "tr1", "Trim out −", Msg.TrimR { secs: -0.25 }, false)
-        pbtn(mut v, "tr2", "Trim out +", Msg.TrimR { secs: 0.25 }, false)
-        pbtn(mut v, "del", "Delete", Msg.Delete, false)
-        pbtn(mut v, "zo", "−", Msg.Zoom { dir: -1 }, false)
-        pbtn(mut v, "zi", "+", Msg.Zoom { dir: 1 }, false)
+    v.row("tr", ui.Box { gap: 6.0, align: .Center, h: .Fixed { pt: TRANSPORT_H }, style: bar }) { mut v =>
+        tbtn(mut v, "split", "Split (S)", Msg.Split)
+        tbtn(mut v, "del", "Delete", Msg.Delete)
+        tbtn(mut v, "xaud", "Extract audio", Msg.ExtractAudio)
+        divider(mut v, "d1")
+        tbtn(mut v, "nl", "◀ Move", Msg.Nudge { secs: -0.5 })
+        tbtn(mut v, "nr", "Move ▶", Msg.Nudge { secs: 0.5 })
+        divider(mut v, "d2")
+        tbtn(mut v, "tl1", "In −", Msg.TrimL { secs: -0.25 })
+        tbtn(mut v, "tl2", "In +", Msg.TrimL { secs: 0.25 })
+        tbtn(mut v, "tr1", "Out −", Msg.TrimR { secs: -0.25 })
+        tbtn(mut v, "tr2", "Out +", Msg.TrimR { secs: 0.25 })
+        v.space()
+        v.text("zl", "Zoom", v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+        tbtn(mut v, "zo", "−", Msg.Zoom { dir: -1 })
+        tbtn(mut v, "zi", "+", Msg.Zoom { dir: 1 })
     }
 }
 
@@ -580,7 +772,7 @@ priv fn timeline(a: App, mut v: ui.View<Msg>) {
     let pps = a.pps
     let total_s = std.num.max(std.f64.ceil(p.secs(p.len())).to_i64() + 6, 20)
     let area = v.style(ui.Style { bg: .Some(BG()), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0, specified: true } })
-    v.scroll("tl", ui.Box { h: .Fixed { pt: 190.0 }, gap: 2.0, style: area }) { mut v =>
+    v.scroll("tl", ui.Box { h: .Fill, gap: 2.0, style: area }) { mut v =>
         // Ruler: one button per second, click to seek.
         let rs = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(10.0, ui.FACE_REGULAR), hover_bg: .Some(PANEL2()) })
         v.row("ruler", ui.Box { gap: 0.0 }) { mut v =>
@@ -594,13 +786,19 @@ priv fn timeline(a: App, mut v: ui.View<Msg>) {
             v.col("tracks", ui.Box { gap: 2.0 }) { mut v =>
                 // Top video track first, as in other editors.
                 let n = p.tracks.len()
-                let n = p.tracks.len()
                 for r in 0..n {
                     let t = n - 1 - r
                     if p.tracks[t].kind == TrackKind.Video { track_row(a, mut v, t, pps, fps) }
                 }
                 for t in 0..n {
                     if p.tracks[t].kind == TrackKind.Audio { track_row(a, mut v, t, pps, fps) }
+                }
+            }
+            for m in 0..p.markers.len() {
+                let mx = TL_LABEL_W + (p.secs(p.markers[m].f) * pps.to_f64()).to_f32()
+                let mp = v.style(ui.Style { pad: ui.Insets { left: mx, top: 0.0, right: 0.0, bottom: 0.0, specified: true } })
+                v.row("mkr${m}", ui.Box { h: .Fill, style: mp }) { mut v =>
+                    v.rect("mkl${m}", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(c(0x4c8dff)) }) })
                 }
             }
             let hp = v.style(ui.Style { pad: ui.Insets { left: head_x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } })
@@ -620,8 +818,11 @@ priv fn track_row(a: App, mut v: ui.View<Msg>, t: u64, pps: f32, fps: f64) {
     v.row("tr${t}", ui.Box { gap: 0.0, h: .Fixed { pt: 40.0 } }) { mut v =>
         v.row("th${t}", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fill, gap: 4.0, align: .Center, style: head }) { mut v =>
             v.text("tn${t}", tr.name, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(if tr.hidden || tr.muted { MUTED() } else { TEXT() }) }))
-            v.button_styled("tm${t}", if tr.kind == TrackKind.Audio { "M" } else { "H" }, mini, if tr.kind == TrackKind.Audio { Msg.ToggleMute { t } } else { Msg.ToggleHide { t } })
-            v.button_styled("tk${t}", if tr.locked { "L" } else { "·" }, mini, Msg.ToggleLock { t })
+            let off = if tr.kind == TrackKind.Audio { tr.muted } else { tr.hidden }
+            let mini_on = v.style(ui.Style { bg: .Some(c(0x7a2f35)), radius: 3.0, pad: ui.Insets { left: 5.0, top: 1.0, right: 5.0, bottom: 1.0, specified: true }, font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+            let lock_on = v.style(ui.Style { bg: .Some(c(0x8a6a1f)), radius: 3.0, pad: ui.Insets { left: 5.0, top: 1.0, right: 5.0, bottom: 1.0, specified: true }, font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+            v.button_styled("tm${t}", if tr.kind == TrackKind.Audio { "M" } else { "H" }, if off { mini_on } else { mini }, if tr.kind == TrackKind.Audio { Msg.ToggleMute { t } } else { Msg.ToggleHide { t } })
+            v.button_styled("tk${t}", if tr.locked { "L" } else { "·" }, if tr.locked { lock_on } else { mini }, Msg.ToggleLock { t })
         }
         v.row("ln${t}", ui.Box { h: .Fill, gap: 0.0, style: lane }) { mut v =>
             let at: i64 = 0
@@ -717,6 +918,42 @@ priv fn add_tool(mut a: App, name: str, args: str) needs { std.sys.Fs, std.sys.P
     }
 }
 
+/// Sets one setting of a clip. Slider moves that follow each other closely share one undo step.
+priv fn set_setting(mut a: App, id: u64, pid: u64, nv: f64, fresh: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let info = param_table()[pid]
+    let now = now_ms()
+    let same = !fresh && a.co_id == id && a.co_p == pid && now - a.co_ms < 700
+    let r = tc(mut a, "update_clips", "{\"ids\":[$id],\"settings\":{${jq(info.name.clone())}:${jn(nv)}}}")
+    if r.ok && same { let _d = a.e.hist.undo.try_pop() }
+    a.co_id = id
+    a.co_p = pid
+    a.co_ms = now
+    a.note = if r.ok { "" } else { r.text.clone() }
+}
+
+/// Saves to the path in the Project tab (or the file already open).
+priv fn project_save_now(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let typed = a.proj_f.value.replace("\\", "/")
+    let target = if typed.len() > 0 { typed } else {
+        match a.e.path {
+            .Some(p) => p.clone()
+            .None => "${default_export().replace("snip-export.mp4", "snip-project.snip")}"
+        }
+    }
+    if typed.len() == 0 { a.proj_f.set(target.clone()) }
+    let over = a.confirm == 3
+    let r = tc(mut a, "project_file", "{\"action\":\"save\",\"path\":${jq(target.clone())},\"overwrite\":$over}")
+    if r.ok {
+        a.confirm = 0
+        a.note = "Saved $target"
+    } else if r.text.contains("already exists") {
+        a.confirm = 3
+        a.note = "That file already exists. Press Save again to replace it."
+    } else {
+        a.note = r.text.clone()
+    }
+}
+
 /// Reacts to one message.
 pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, DropSys } {
     let p = a.e.p
@@ -755,7 +992,6 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             if !a.live_on {
                 a.live_on = true
                 cmds.send(Msg.Live)
-                cmds.send(Msg.Mem)
             }
         }
         .Live => {
@@ -853,6 +1089,144 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             }
         }
         .Tab { i } => a.tab = i
+        .SetParam { p: pid, v: val } => {
+            if a.sel is .Some(id) {
+                let info = param_table()[pid]
+                set_setting(mut a, id, pid, std.f64.clamp(std.f64.round(val.to_f64() * 10.0) / 10.0, info.min, info.max), false)
+            }
+        }
+        .Scrub { v: fv } => a.head = std.num.max(std.f32.round(fv).to_i64(), 0)
+        .ToStart => a.head = 0
+        .ToEnd => a.head = std.num.max(p.len() - 1, 0)
+        .CurveCh { i } => a.curve_ch = i
+        .CurveDrag { kind, fx, fy } => {
+            if a.sel is .Some(id) {
+                if kind == 0 {
+                    let pt = std.f32.round(fx * 4.0).to_i64()
+                    a.curve_pt = if pt < 0 { 0 } else if pt > 4 { 4 } else { pt.to_u64() }
+                }
+                if kind <= 2 {
+                    let h = std.f32.min(std.f32.max(1.0 - fy, 0.0), 1.0)
+                    set_setting(mut a, id, P_CURVE + a.curve_ch * 5 + a.curve_pt, std.f64.round(h.to_f64() * 1000.0) / 10.0, kind == 0)
+                }
+            }
+        }
+        .CurveReset => {
+            if a.sel is .Some(id) {
+                let table = param_table()
+                let parts: Vec<str> = []
+                for i in 0..5 { parts.push("${jq(table[P_CURVE + a.curve_ch * 5 + i].name.clone())}:${jn(i.to_f64() * 25.0)}") }
+                let r = tc(mut a, "update_clips", "{\"ids\":[$id],\"settings\":{${std.text.join(parts, ",")}}}")
+                a.note = if r.ok { "" } else { r.text.clone() }
+            }
+        }
+        .Band { i } => a.band = i
+        .BandReset => {
+            if a.sel is .Some(id) {
+                let table = param_table()
+                let parts: Vec<str> = []
+                for k in 0..3 { parts.push("${jq(table[P_HSL + a.band * 3 + k].name.clone())}:0") }
+                let r = tc(mut a, "update_clips", "{\"ids\":[$id],\"settings\":{${std.text.join(parts, ",")}}}")
+                a.note = if r.ok { "" } else { r.text.clone() }
+            }
+        }
+        .Auto { k } => {
+            if a.sel is .Some(id) {
+                let shape = match k {
+                    0 => "fade_in"
+                    1 => "fade_out"
+                    2 => "auto_duck"
+                    3 => "pan_sweep"
+                    _ => "clear"
+                }
+                let r = tc(mut a, "automate_audio", "{\"id\":$id,\"shape\":\"$shape\",\"seconds\":1}")
+                a.note = if r.ok { "Sound automation: $shape" } else { r.text.clone() }
+            } else {
+                a.note = "Select a clip on the timeline first."
+            }
+        }
+        .Multicam { every } => {
+            let angles: Vec<str> = []
+            for t in 0..p.tracks.len() {
+                if p.tracks[t].kind != TrackKind.Video { continue }
+                if p.tracks[t].clip_at(a.head) is .Some(ci) { angles.push("${p.tracks[t].clips[ci].id}") }
+            }
+            if angles.len() < 2 {
+                a.note = "Stack at least two video clips on different tracks at the playhead first."
+            } else {
+                let r = tc(mut a, "multicam_cut", "{\"angles\":[${std.text.join(angles, ",")}],\"every\":${jn(every)}}")
+                a.note = if r.ok { "Cut between ${angles.len()} angles." } else { r.text.clone() }
+            }
+        }
+        .Nest => {
+            if a.sel is .Some(id) {
+                a.note = "Drawing the clip…"
+                let r = tc(mut a, "nest_range", "{\"ids\":[$id]}")
+                if r.ok {
+                    let cid = ji(std.json.Value.parse(r.text) catch { std.json.Bad { .. } => std.json.Value.Null }, "clip_id")
+                    if cid is .Some(x) { a.sel = .Some(x) }
+                    a.note = "Nested into one clip."
+                } else {
+                    a.note = r.text.clone()
+                }
+            } else {
+                a.note = "Select a clip on the timeline first."
+            }
+        }
+        .AddMarker => {
+            let said = "Marker added at ${secs_text(p, a.head)}."
+            let r = tc(mut a, "set_markers", "{\"add\":[{\"time\":$at,\"name\":\"Marker ${p.markers.len() + 1}\"}]}")
+            a.note = if r.ok { said } else { r.text.clone() }
+        }
+        .ClearMarkers => {
+            let r = tc(mut a, "set_markers", "{\"clear\":true}")
+            a.note = if r.ok { "Markers cleared." } else { r.text.clone() }
+        }
+        .ProjPath { c } => { let _x = a.proj_f.apply_change(c) }
+        .ProjSave => project_save_now(mut a)
+        .ProjNew => {
+            if a.e.dirty && a.confirm != 1 {
+                a.confirm = 1
+                a.note = "There are unsaved changes. Press New again to discard them."
+            } else {
+                let r = tc(mut a, "project_file", "{\"action\":\"new\",\"discard_changes\":true}")
+                a.confirm = 0
+                if r.ok {
+                    a.sel = .None
+                    a.head = 0
+                    a.thumbs = []
+                    a.frame = ui.ImageId.none()
+                }
+                a.note = if r.ok { "New project." } else { r.text.clone() }
+            }
+        }
+        .ProjOpen => {
+            let path = a.proj_f.value.replace("\\", "/")
+            if path.len() == 0 {
+                a.note = "Type the path of a .snip file in the Project tab first."
+            } else if a.e.dirty && a.confirm != 2 {
+                a.confirm = 2
+                a.note = "There are unsaved changes. Press Open again to discard them."
+            } else {
+                let r = tc(mut a, "project_file", "{\"action\":\"open\",\"path\":${jq(path)},\"discard_changes\":true}")
+                a.confirm = 0
+                if r.ok {
+                    a.sel = .None
+                    a.head = 0
+                    a.thumbs = []
+                    a.frame = ui.ImageId.none()
+                }
+                a.note = if r.ok { "Opened." } else { r.text.clone() }
+            }
+        }
+        .Canvas { w, h } => {
+            let r = tc(mut a, "set_project", "{\"width\":$w,\"height\":$h}")
+            a.note = if r.ok { "Picture size ${w}×${h}." } else { r.text.clone() }
+        }
+        .Rate { fps } => {
+            let r = tc(mut a, "set_project", "{\"fps\":${jn(fps)}}")
+            a.note = if r.ok { "Frame rate ${jn(fps)}." } else { r.text.clone() }
+        }
         .Adjust { p: pid, dir } => {
             if a.sel is .Some(id) {
                 if p.clip(id) is .Some(cl) {
@@ -896,8 +1270,24 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         }
         .ImportPath { c } => { let _x = a.import_f.apply_change(c) }
         .ExportPath { c } => { let _x = a.export_f.apply_change(c) }
+        .Fmt { i } => {
+            let f = export_formats()
+            if i < f.len() {
+                a.fmt = i
+                a.export_f.set(path_with(a.export_f.value.clone(), f[i].1.clone()))
+            }
+        }
+        .Quality { i } => a.qual = i
         .Export => {
-            let r = tc(mut a, "export", "{\"output\":${jq(a.export_f.value.replace("\\", "/"))}}")
+            let f = export_formats()
+            let q = match a.qual {
+                0 => "low"
+                1 => "medium"
+                _ => "high"
+            }
+            let codec = f[a.fmt].2.clone()
+            let codec_arg = if codec.is_empty() { "" } else { ",\"codec\":${jq(codec)}" }
+            let r = tc(mut a, "export", "{\"output\":${jq(a.export_f.value.replace("\\", "/"))},\"quality\":\"$q\"$codec_arg}")
             a.note = if r.ok { "Exporting…" } else { r.text.clone() }
             if r.ok {
                 a.busy = true
@@ -926,26 +1316,98 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
             }
         }
         .LTab { i } => a.ltab = i
+        .SideFile { kind } => {
+            let names: Vec<(str, str)> = [("srt", "srt"), ("vtt", "vtt"), ("edl", "edl"), ("markers_csv", "csv"), ("fcpxml", "fcpxml"), ("otio", "otio")]
+            let n = names[kind].clone()
+            let out = "${path_base(a.export_f.value.clone())}.${n.1}"
+            let r = tc(mut a, "export_timeline", "{\"format\":${jq(n.0)},\"output\":${jq(out.clone())}}")
+            a.note = if r.ok { "Wrote $out" } else { r.text.clone() }
+        }
+        .Loudness => {
+            let r = tc(mut a, "analyze_loudness", "{}")
+            if r.ok {
+                let m = std.json.Value.parse(r.text) catch { std.json.Bad { .. } => std.json.Value.Null }
+                a.note = "Loudness ${jn(jf(m, "integrated_lufs") ?? 0.0)} LUFS, true peak ${jn(jf(m, "true_peak_dbfs") ?? 0.0)} dBFS"
+            } else {
+                a.note = r.text.clone()
+            }
+        }
+        .Scope { kind } => {
+            let names: Vec<str> = ["waveform", "parade", "vectorscope", "histogram"]
+            let out = "${path_base(a.export_f.value.clone())}_scope_${names[kind]}.png"
+            let r = tc(mut a, "scopes", "{\"kind\":${jq(names[kind].clone())},\"time\":$at,\"output\":${jq(out.clone())}}")
+            a.note = if r.ok { "Scope saved: $out" } else { r.text.clone() }
+        }
+        .Slip { secs } => {
+            if a.sel is .Some(id) {
+                let r = tc(mut a, "slip_clip", "{\"id\":$id,\"by\":${jn(secs)}}")
+                a.note = if r.ok { "" } else { r.text.clone() }
+            } else {
+                a.note = "Select a clip on the timeline first."
+            }
+        }
+        .Roll { secs } => {
+            if a.sel is .Some(id) {
+                if p.clip(id) is .Some(cl) {
+                    let r = tc(mut a, "roll_edit", "{\"left_id\":$id,\"time\":${jn(p.secs(cl.end()) + secs)}}")
+                    a.note = if r.ok { "" } else { r.text.clone() }
+                }
+            } else {
+                a.note = "Select the clip before the cut first."
+            }
+        }
+        .RippleDelete => {
+            if a.sel is .Some(id) {
+                let r = tc(mut a, "delete_clips", "{\"ids\":[$id],\"close_gap\":true}")
+                if r.ok { a.sel = .None }
+                a.note = if r.ok { "" } else { r.text.clone() }
+            } else {
+                a.note = "Select a clip on the timeline first."
+            }
+        }
+        .SetFx { k, v: fv } => {
+            if a.sel is .Some(id) {
+                let x = std.f64.round(fv.to_f64())
+                let body = match k {
+                    0 => "\"compressor\":${jn(x)}"
+                    1 => "\"echo\":${jn(x)}"
+                    2 => "\"reverb\":${jn(x)}"
+                    _ => "\"eq_gain\":${jn(x)}"
+                }
+                let now = now_ms()
+                let same = a.co_id == id && a.co_p == 1000 + k && now - a.co_ms < 700
+                let r = tc(mut a, "update_clips", "{\"ids\":[$id],$body}")
+                if r.ok && same { let _d = a.e.hist.undo.try_pop() }
+                a.co_id = id
+                a.co_p = 1000 + k
+                a.co_ms = now
+                a.note = if r.ok { "" } else { r.text.clone() }
+            }
+        }
+        .Fx { k, dir } => {
+            if a.sel is .Some(id) {
+                if p.clip(id) is .Some(cl) {
+                    let f = cl.afx
+                    let d = dir.to_f64()
+                    let body = match k {
+                        0 => "\"compressor\":${jn(std.f64.clamp(f.comp + 10.0 * d, 0.0, 100.0))}"
+                        1 => "\"echo\":${jn(std.f64.clamp(f.echo + 10.0 * d, 0.0, 100.0))}"
+                        2 => "\"reverb\":${jn(std.f64.clamp(f.reverb + 10.0 * d, 0.0, 100.0))}"
+                        3 => "\"eq_gain\":${jn(std.f64.clamp(f.eq_gain + d, -18.0, 18.0))}"
+                        4 => "\"eq_freq\":${jn(std.f64.clamp(f.eq_freq * (if dir > 0 { 1.25 } else { 0.8 }), 40.0, 16000.0))}"
+                        _ => "\"limiter\":${!f.limiter}"
+                    }
+                    let r = tc(mut a, "update_clips", "{\"ids\":[$id],$body}")
+                    a.note = if r.ok { "" } else { r.text.clone() }
+                }
+            }
+        }
         .ExtractAudio => {
             if a.sel is .Some(id) {
                 let r = tc(mut a, "extract_audio", "{\"clip_id\":$id}")
                 a.note = if r.ok { "Sound taken out onto its own track." } else { r.text.clone() }
             } else {
                 a.note = "Select a video clip on the timeline first."
-            }
-        }
-        .Mem => {
-            a.ram_mb = mem_mb()
-            cmds.after(std.time.millis(1000), Msg.Mem)
-        }
-        .RamDrag { kind, dx, dy } => {
-            if kind == 0 {
-                a.ram_r0 = a.ram_r
-                a.ram_b0 = a.ram_b
-            } else if kind == 1 || kind == 2 {
-                // Moving the pointer right or down moves the box away from the right and bottom edges.
-                a.ram_r = std.f32.max(a.ram_r0 - dx, 0.0)
-                a.ram_b = std.f32.max(a.ram_b0 - dy, 0.0)
             }
         }
         .Thumbs => ()
@@ -1285,6 +1747,8 @@ priv fn lib_drag_msg(id: u64, ev: ui.DragEvent) -> Option<Msg> {
 /// Heights that the timeline position depends on. They are fixed so long text cannot move the timeline.
 priv const TOP_H: f32 = 46.0
 priv const TRANSPORT_H: f32 = 42.0
+/// Height of the row holding the library, preview and inspector.
+priv const MID_H: f32 = 392.0
 
 /// `s` cut to at most `n` bytes (never inside a character) with an ellipsis.
 priv fn short_text(s: str, n: u64) -> str {
@@ -1298,7 +1762,7 @@ priv fn short_text(s: str, n: u64) -> str {
 
 /// Timeline layout in points, measured from the top of the window: the top bar, the 322 pt middle
 /// row and the transport row come first, then the ruler (20) and 40 pt track rows 2 apart.
-priv const TL_ROWS_TOP: f32 = 432.0
+priv const TL_ROWS_TOP: f32 = 502.0
 priv const TL_ROW_STEP: f32 = 42.0
 priv const TL_LABEL_W: f32 = 96.0
 

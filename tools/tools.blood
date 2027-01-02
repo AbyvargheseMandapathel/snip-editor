@@ -185,6 +185,11 @@ pub fn clip_json(p: Project, c: Clip, full: bool) -> str {
     if c.afx.level { o.push(("even_loudness", "true")) }
     if c.key_color is .Some(k) { o.push(("green_screen", jq(hex(Rgba { r: k.r, g: k.g, b: k.b, a: 255 })))) }
     if c.afx.denoise > 0.0 { o.push(("noise_removal", jn(c.afx.denoise))) }
+    if c.afx.comp > 0.0 { o.push(("compressor", jn(c.afx.comp))) }
+    if c.afx.echo > 0.0 { o.push(("echo", jn(c.afx.echo))) }
+    if c.afx.reverb > 0.0 { o.push(("reverb", jn(c.afx.reverb))) }
+    if c.afx.eq_gain != 0.0 { o.push(("eq_gain", jn(c.afx.eq_gain))); o.push(("eq_freq", jn(c.afx.eq_freq))) }
+    if c.afx.limiter { o.push(("limiter", "true")) }
     if full {
         match c.src {
             Src.Text { style } => {
@@ -996,6 +1001,12 @@ priv fn t_update_clips(mut p: Project, a: std.json.Value) -> str fails { Fail } 
         c.afx.denoise = clamp_set(a, "noise_removal", c.afx.denoise, 0.0, 100.0)
         c.afx.bass = clamp_set(a, "bass", c.afx.bass, -18.0, 18.0)
         c.afx.treble = clamp_set(a, "treble", c.afx.treble, -18.0, 18.0)
+        c.afx.comp = clamp_set(a, "compressor", c.afx.comp, 0.0, 100.0)
+        c.afx.echo = clamp_set(a, "echo", c.afx.echo, 0.0, 100.0)
+        c.afx.reverb = clamp_set(a, "reverb", c.afx.reverb, 0.0, 100.0)
+        c.afx.eq_freq = clamp_set(a, "eq_freq", c.afx.eq_freq, 40.0, 16000.0)
+        c.afx.eq_gain = clamp_set(a, "eq_gain", c.afx.eq_gain, -18.0, 18.0)
+        if jb(a, "limiter") is .Some(v) { c.afx.limiter = v }
         let is_text = c.is_text()
         let ai = apply_anim(p, jget(a, "animate_in"), c.anim_in, c.anim_in_len, is_text)?
         c.anim_in = ai.0
@@ -1071,6 +1082,11 @@ priv fn run_edit(mut p: Project, name: str, a: std.json.Value) -> str fails { Fa
         "split_clips" => t_split_clips(mut p, a)?
         "extract_audio" => t_extract_audio(mut p, a)?
         "delete_clips" => t_delete_clips(mut p, a)?
+        "slip_clip" => t_slip_clip(mut p, a)?
+        "roll_edit" => t_roll_edit(mut p, a)?
+        "remove_range" => t_remove_range(mut p, a)?
+        "automate_audio" => t_automate_audio(mut p, a)?
+        "multicam_cut" => t_multicam_cut(mut p, a)?
         "set_keyframes" => t_set_keyframes(mut p, a)?
         "speed_curve" => t_speed_curve(mut p, a)?
         "apply_look" => t_apply_look(mut p, a)?
@@ -1346,10 +1362,14 @@ priv fn run_tool(mut e: Engine, def: ToolDef, a: std.json.Value) -> str needs { 
         "get_status" => t_get_status(mut e, a)?
         "cancel_export" => t_cancel_export(mut e, a)?
         "preview_frame" => t_preview_frame(mut e, a)?
+        "export_timeline" => t_export_timeline(mut e, a)?
+        "analyze_loudness" => t_analyze_loudness(mut e, a)?
+        "scopes" => t_scopes(mut e, a)?
         "remove_silence" => media_edit(mut e, a, def.name)?
         "mark_beats" => media_edit(mut e, a, def.name)?
         "detect_scenes" => media_edit(mut e, a, def.name)?
         "reverse_clip" => media_edit(mut e, a, def.name)?
+        "nest_range" => media_edit(mut e, a, def.name)?
         _ => {
             // Editing tools: one undo step, and a failure changes nothing.
             let snapshot = e.p.clone()

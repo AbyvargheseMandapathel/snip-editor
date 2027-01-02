@@ -1,0 +1,302 @@
+/// Panels of the inspector and library that are more than a list of buttons: slider rows, the
+/// curve editor, the HSL mixer, and the Tools and Project tabs.
+namespace snip
+
+// ---------------------------------------------------------------- small pieces
+
+/// A section heading with a thin rule under it.
+priv fn heading(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+    v.text(key, label, st)
+}
+
+/// Draws a small rectangle `(w, h)` at `(x, y)` inside the enclosing stack.
+priv fn put(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, st: ui.StyleId) {
+    let holder = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } })
+    v.col("${key}h", ui.Box { w: .Fill, h: .Fill, style: holder }) { mut v =>
+        v.rect(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st })
+    }
+}
+
+/// A button that fills `w` points, in the small secondary style.
+priv fn sbtn(mut v: ui.View<Msg>, key: str, label: str, w: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2f3a)), radius: 6.0, color: .Some(TEXT()),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Center),
+        pad: ui.Insets { left: 4.0, top: 5.0, right: 4.0, bottom: 0.0, specified: true },
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, msg)
+}
+
+// ---------------------------------------------------------------- slider rows
+
+/// A slider in the editor's own colours: track, filled part and knob. Press or drag to set it. It sends
+/// `Scrub` (a frame number) in mode 1, `SetFx` for sound effect `pid` in mode 2, otherwise `SetParam` for setting `pid`.
+priv fn slider_bar(mut v: ui.View<Msg>, key: str, value: f64, lo: f64, hi: f64, w: f32, mode: u8, pid: u64) {
+    let frac: f64 = if hi > lo { std.f64.clamp((value - lo) / (hi - lo), 0.0, 1.0) } else { 0.0 }
+    let fw: f32 = std.f32.max((w - 14.0) * frac.to_f32() + 7.0, 1.0)
+    let track = v.style(ui.Style { bg: .Some(c(0x2a2e38)), radius: 2.0 })
+    let fill = v.style(ui.Style { bg: .Some(ACCENT()), radius: 2.0 })
+    let knob = v.style(ui.Style { bg: .Some(c(0xf4f6fa)), radius: 7.0, border_w: 2.0, border: .Some(c(0x15171c)) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)) })
+    let fl = lo.to_f32()
+    let fh = hi.to_f32()
+    v.stack("${key}st", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        put(mut v, "${key}t", 0.0, 9.0, w, 4.0, track)
+        put(mut v, "${key}f", 0.0, 9.0, fw, 4.0, fill)
+        put(mut v, "${key}k", (w - 14.0) * frac.to_f32(), 4.0, 14.0, 14.0, knob)
+        v.button_box("${key}h", "", .Fixed { pt: w }, .Fixed { pt: 22.0 }, clear, Msg.Step { frames: 0 })
+        v.on_drag({ ev => slider_drag_msg(mode, pid, fl, fh, ev) })
+    }
+}
+
+priv fn slider_drag_msg(mode: u8, pid: u64, lo: f32, hi: f32, ev: ui.DragEvent) -> Option<Msg> {
+    let cancelled = match ev.kind {
+        ui.DragKind.Cancel => true
+        _ => false
+    }
+    if cancelled { return .None }
+    let fx = std.f32.min(std.f32.max((ev.x - ev.rect.x) / ev.rect.w, 0.0), 1.0)
+    let val = lo + (hi - lo) * fx
+    if mode == 1 { .Some(Msg.Scrub { v: val }) } else if mode == 2 { .Some(Msg.SetFx { k: pid, v: val }) } else { .Some(Msg.SetParam { p: pid, v: val }) }
+}
+
+/// One setting as `name  ----o----  value  ↺`. Dragging the slider sets the value.
+priv fn param_row(mut v: ui.View<Msg>, cl: Clip, info: ParamInfo) {
+    let pid = info.id
+    let val = cl.props.get(pid)
+    let changed = val != info.def
+    let keyed = cl.props.keyed(pid)
+    let name = v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let num = v.style(ui.Style { color: .Some(if changed { ACCENT() } else { MUTED() }), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Right) })
+    let rst = v.style(ui.Style {
+        bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2f3a)), radius: 4.0, color: .Some(if changed { TEXT() } else { MUTED() }),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Center),
+    })
+    v.row("pr${pid}", ui.Box { gap: 4.0, align: .Center, h: .Fixed { pt: 26.0 } }) { mut v =>
+        v.col("pnb${pid}", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v =>
+            v.text("pn${pid}", short_text(if keyed { "◆ ${info.name}" } else { info.name.clone() }, 15), name)
+        }
+        slider_bar(mut v, "ps${pid}", val, info.min, info.max, 108.0, 0, pid)
+        v.col("pvb${pid}", ui.Box { w: .Fixed { pt: 46.0 } }) { mut v =>
+            v.text("pv${pid}", "${fmt_val(std.f64.round(val * 10.0) / 10.0)}${info.unit}", num)
+        }
+        v.button_box("pr${pid}x", "×", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }, rst, Msg.Reset { p: pid })
+    }
+}
+
+// ---------------------------------------------------------------- curves
+
+/// The curve through five points at 0, .25, .5, .75 and 1 (each y in 0..1): the same smooth,
+/// never-overshooting shape ffmpeg draws with `interp=pchip`.
+priv fn pchip(y: [f64], x: f64) -> f64 {
+    let d: Vec<f64> = []
+    for k in 0..4 { d.push((y[k + 1] - y[k]) / 0.25) }
+    let m: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 1..4 {
+        if d[k - 1] * d[k] > 0.0 { m[k] = 2.0 * d[k - 1] * d[k] / (d[k - 1] + d[k]) }
+    }
+    let e0 = (3.0 * d[0] - m[1]) / 2.0
+    if e0 * d[0] <= 0.0 { e0 = 0.0 } else if d[0] * d[1] <= 0.0 && std.f64.abs(e0) > 3.0 * std.f64.abs(d[0]) { e0 = 3.0 * d[0] }
+    m[0] = e0
+    let e1 = (3.0 * d[3] - m[3]) / 2.0
+    if e1 * d[3] <= 0.0 { e1 = 0.0 } else if d[3] * d[2] <= 0.0 && std.f64.abs(e1) > 3.0 * std.f64.abs(d[3]) { e1 = 3.0 * d[3] }
+    m[4] = e1
+    let xs = std.f64.clamp(x, 0.0, 1.0)
+    let seg: u64 = std.f64.floor(xs / 0.25).to_u64()
+    if seg > 3 { seg = 3 }
+    let t = (xs - seg.to_f64() * 0.25) / 0.25
+    let t2 = t * t
+    let t3 = t2 * t
+    let r = (2.0 * t3 - 3.0 * t2 + 1.0) * y[seg] + (t3 - 2.0 * t2 + t) * 0.25 * m[seg] + (-2.0 * t3 + 3.0 * t2) * y[seg + 1] + (t3 - t2) * 0.25 * m[seg + 1]
+    std.f64.clamp(r, 0.0, 1.0)
+}
+
+priv fn curve_colour(ch: u64) -> ui.Color {
+    match ch {
+        0 => c(0xf2f3f7)
+        1 => c(0xff5a5f)
+        2 => c(0x4fd15f)
+        _ => c(0x4c8dff)
+    }
+}
+
+priv const CV: f32 = 180.0
+
+/// The curve graph: drag a point up or down to bend the tone curve.
+priv fn curve_graph(a: App, mut v: ui.View<Msg>, cl: Clip) {
+    let ch = a.curve_ch
+    let ys: Vec<f64> = []
+    for i in 0..5 { ys.push(cl.props.get(P_CURVE + ch * 5 + i) / 100.0) }
+    let box = v.style(ui.Style { bg: .Some(c(0x0b0c0f)), radius: 8.0, border_w: 1.0, border: .Some(LINE()) })
+    let grid = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 0.07)) })
+    let diag = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 0.10)), radius: 2.0 })
+    let dot = v.style(ui.Style { bg: .Some(curve_colour(ch)), radius: 2.0 })
+    let knob = v.style(ui.Style { bg: .Some(ACCENT()), radius: 5.0, border_w: 2.0, border: .Some(c(0x0b0c0f)) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.03)), radius: 8.0 })
+    v.stack("cvg", ui.Box { w: .Fixed { pt: CV }, h: .Fixed { pt: CV }, style: box }) { mut v =>
+        for k in 1..4 {
+            let f = CV * k.to_f32() / 4.0
+            put(mut v, "cgx${k}", f, 0.0, 1.0, CV, grid)
+            put(mut v, "cgy${k}", 0.0, f, CV, 1.0, grid)
+        }
+        for s in 0..24 {
+            let f = s.to_f32() * (CV - 3.0) / 23.0
+            put(mut v, "cd${s}", f, CV - 3.0 - f, 2.0, 2.0, diag)
+        }
+        for s in 0..64 {
+            let x = s.to_f64() / 63.0
+            let y = pchip(ys, x)
+            put(mut v, "cp${s}", (x * (CV - 4.0).to_f64()).to_f32(), ((1.0 - y) * (CV - 4.0).to_f64()).to_f32(), 3.0, 3.0, dot)
+        }
+        for i in 0..5 {
+            let x = (i.to_f64() * 0.25 * (CV - 10.0).to_f64()).to_f32()
+            let y = ((1.0 - ys[i]) * (CV - 10.0).to_f64()).to_f32()
+            put(mut v, "ck${i}", x, y, 10.0, 10.0, knob)
+        }
+        v.button_box("cvhit", "", .Fixed { pt: CV }, .Fixed { pt: CV }, clear, Msg.Step { frames: 0 })
+        v.on_drag({ ev => curve_drag_msg(ev) })
+    }
+}
+
+priv fn curve_drag_msg(ev: ui.DragEvent) -> Option<Msg> {
+    let kind: u8 = match ev.kind {
+        ui.DragKind.Start => 0
+        ui.DragKind.Move => 1
+        ui.DragKind.End => 2
+        ui.DragKind.Cancel => 3
+    }
+    // `start_x` is where the press began, so the chosen point never jumps while dragging.
+    let fx = (ev.start_x - ev.rect.x) / ev.rect.w
+    let fy = (ev.y - ev.rect.y) / ev.rect.h
+    .Some(Msg.CurveDrag { kind, fx, fy })
+}
+
+priv fn curves_panel(a: App, mut v: ui.View<Msg>, cl: Clip) {
+    let names: Vec<str> = ["Master", "Red", "Green", "Blue"]
+    v.row("cvch", ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..4 { choice_chip(mut v, "cvc", names[i].clone(), i, a.curve_ch == i, 66.0) }
+    }
+    curve_graph(a, mut v, cl)
+    let muted = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
+    let ch = a.curve_ch
+    let moved = false
+    for i in 0..5 {
+        if cl.props.get(P_CURVE + ch * 5 + i) != i.to_f64() * 25.0 { moved = true }
+    }
+    v.row("cvfoot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text("cvhint", "Drag the dots. Black, shadow, mid, light, white.", muted)
+    }
+    sbtn(mut v, "cvreset", if moved { "Reset this curve" } else { "Curve is straight" }, 120.0, Msg.CurveReset)
+}
+
+// ---------------------------------------------------------------- HSL mixer
+
+priv fn band_colour(b: u64) -> ui.Color {
+    match b {
+        0 => c(0xe5484d)
+        1 => c(0xf2c230)
+        2 => c(0x46b946)
+        3 => c(0x2fc4d6)
+        4 => c(0x3b6fe0)
+        _ => c(0xd14ac8)
+    }
+}
+
+priv fn hsl_panel(a: App, mut v: ui.View<Msg>, cl: Clip) {
+    let names: Vec<str> = ["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"]
+    v.row("hslb", ui.Box { gap: 4.0 }) { mut v =>
+        for b in 0..6 {
+            let on = a.band == b
+            let touched = cl.props.get(P_HSL + b * 3) != 0.0 || cl.props.get(P_HSL + b * 3 + 1) != 0.0 || cl.props.get(P_HSL + b * 3 + 2) != 0.0
+            let st = v.style(ui.Style {
+                bg: .Some(band_colour(b)), hover_bg: .Some(band_colour(b).with_alpha(0.85)), radius: 6.0,
+                border_w: if on { 2.0 } else { 0.0 }, border: .Some(c(0xffffff)), opacity: if on || touched { 1.0 } else { 0.55 },
+                color: .Some(c(0x0a0a0c)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), text_align: .Some(ui.TextAlign.Center),
+            })
+            v.button_box("hb${b}", if touched { "•" } else { "" }, .Fixed { pt: 40.0 }, .Fixed { pt: 26.0 }, st, Msg.Band { i: b })
+        }
+    }
+    v.text("hbn", "${names[a.band]} band", v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+    let table = param_table()
+    for k in 0..3 { param_row(mut v, cl, table[P_HSL + a.band * 3 + k].clone()) }
+    sbtn(mut v, "hslreset", "Reset this band", 120.0, Msg.BandReset)
+}
+
+// ---------------------------------------------------------------- tools tab
+
+priv fn tools_tab(a: App, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    heading(mut v, "th1", "SOUND AUTOMATION  ·  SELECTED CLIP")
+    v.text("thh1", if a.sel is .Some(_) { "Writes volume keyframes you can see in the Sound tab." } else { "Select a clip on the timeline first." }, muted)
+    v.row("ta1", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "au0", "Fade in", 128.0, Msg.Auto { k: 0 })
+        sbtn(mut v, "au1", "Fade out", 128.0, Msg.Auto { k: 1 })
+    }
+    v.row("ta2", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "au2", "Duck under speech", 128.0, Msg.Auto { k: 2 })
+        sbtn(mut v, "au3", "Pan sweep", 128.0, Msg.Auto { k: 3 })
+    }
+    sbtn(mut v, "au4", "Clear automation", 128.0, Msg.Auto { k: 4 })
+    heading(mut v, "th2", "MULTICAM")
+    v.text("thh2", "Cuts between the video clips stacked at the playhead, one per track.", muted)
+    v.row("tm1", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "mc2", "Every 2 s", 82.0, Msg.Multicam { every: 2.0 })
+        sbtn(mut v, "mc4", "Every 4 s", 82.0, Msg.Multicam { every: 4.0 })
+        sbtn(mut v, "mc8", "Every 8 s", 82.0, Msg.Multicam { every: 8.0 })
+    }
+    heading(mut v, "th3", "NEST")
+    v.text("thh3", "Draws the selected clip with all its effects into one new clip.", muted)
+    sbtn(mut v, "nest", "Nest selected clip", 150.0, Msg.Nest)
+    heading(mut v, "th4", "MARKERS")
+    v.row("tk1", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "mk0", "Add at playhead", 128.0, Msg.AddMarker)
+        sbtn(mut v, "mk1", "Clear all", 128.0, Msg.ClearMarkers)
+    }
+    heading(mut v, "th5", "MEASURE")
+    sbtn(mut v, "loud", "Loudness (LUFS)", 150.0, Msg.Loudness)
+    v.row("sc1", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "sc0", "Waveform", 128.0, Msg.Scope { kind: 0 })
+        sbtn(mut v, "sc2", "Vectorscope", 128.0, Msg.Scope { kind: 2 })
+    }
+    v.row("sc2r", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "sc1b", "RGB parade", 128.0, Msg.Scope { kind: 1 })
+        sbtn(mut v, "sc3", "Histogram", 128.0, Msg.Scope { kind: 3 })
+    }
+}
+
+// ---------------------------------------------------------------- project tab
+
+priv fn project_tab(a: App, mut v: ui.View<Msg>) {
+    let muted = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    heading(mut v, "pj1", "PROJECT FILE")
+    v.text("pjn", "${a.e.p.name}${if a.e.dirty { "  ·  unsaved changes" } else { "" }}", v.style(ui.Style { color: .Some(if a.e.dirty { ACCENT() } else { TEXT() }), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
+    let where_ = match a.e.path {
+        .Some(p) => p.clone()
+        .None => "Not saved yet"
+    }
+    v.text("pjp", short_text(where_, 44), muted)
+    ui.kit.field(mut v, "pjf", "Full path ending in .snip", a.proj_f, .Dark, { move c => Msg.ProjPath { c } })
+    v.row("pjb", ui.Box { gap: 6.0 }) { mut v =>
+        pbtn(mut v, "pj_save", "Save", Msg.ProjSave, true)
+        pbtn(mut v, "pj_open", "Open", Msg.ProjOpen, false)
+        pbtn(mut v, "pj_new", "New", Msg.ProjNew, false)
+    }
+    heading(mut v, "pj2", "PROJECT SETTINGS")
+    v.text("pjs", "${a.e.p.w}×${a.e.p.h}  ·  ${jn(a.e.p.fps())} fps  ·  ${a.e.p.tracks.len()} tracks  ·  ${a.e.p.markers.len()} markers", muted)
+    v.row("pjr1", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "r1080", "1920×1080", 82.0, Msg.Canvas { w: 1920, h: 1080 })
+        sbtn(mut v, "r4k", "3840×2160", 82.0, Msg.Canvas { w: 3840, h: 2160 })
+        sbtn(mut v, "r720", "1280×720", 82.0, Msg.Canvas { w: 1280, h: 720 })
+    }
+    v.row("pjr2", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "rv", "1080×1920", 82.0, Msg.Canvas { w: 1080, h: 1920 })
+        sbtn(mut v, "rs", "1080×1080", 82.0, Msg.Canvas { w: 1080, h: 1080 })
+    }
+    v.row("pjf1", ui.Box { gap: 6.0 }) { mut v =>
+        sbtn(mut v, "f24", "24 fps", 62.0, Msg.Rate { fps: 24.0 })
+        sbtn(mut v, "f25", "25 fps", 62.0, Msg.Rate { fps: 25.0 })
+        sbtn(mut v, "f30", "30 fps", 62.0, Msg.Rate { fps: 30.0 })
+        sbtn(mut v, "f60", "60 fps", 62.0, Msg.Rate { fps: 60.0 })
+    }
+}

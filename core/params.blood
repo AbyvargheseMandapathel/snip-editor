@@ -4,7 +4,7 @@ namespace snip
 
 /// The panel a parameter is shown in.
 @derive(Eq, Show, Copy, std.Json)
-pub enum Group { Transform, Crop, Light, Color, Tone, Effect, Motion, Key, Mask, Audio }
+pub enum Group { Transform, Crop, Light, Color, Tone, Effect, Motion, Key, Mask, Audio, Curves, Hsl }
 
 /// One editable parameter.
 pub struct ParamInfo {
@@ -77,7 +77,14 @@ pub const P_MASK_FEATHER: u64 = 54
 pub const P_VOLUME: u64 = 55
 pub const P_PAN: u64 = 56
 
-pub const NP: u64 = 57
+/// Curves: five points (black, shadow, mid, light, white) each for master, red, green and blue; the
+/// id of channel `ch` (0 master .. 3 blue), point `i` is `P_CURVE + ch * 5 + i`.
+pub const P_CURVE: u64 = 57
+/// HSL mixer: hue, saturation and lightness for each of six colour bands (red, yellow, green, cyan,
+/// blue, magenta); the id of band `b`, part `k` (0 hue, 1 sat, 2 lum) is `P_HSL + b * 3 + k`.
+pub const P_HSL: u64 = 77
+
+pub const NP: u64 = 95
 
 /// The whole parameter table, in id order.
 pub fn param_table() -> Vec<ParamInfo> {
@@ -139,5 +146,19 @@ pub fn param_table() -> Vec<ParamInfo> {
     t.push(ParamInfo { id: 54, key: "MaskFeather", group: Group.Mask, name: "Feather", min: 0.0, max: 100.0, def: 5.0, unit: "" })
     t.push(ParamInfo { id: 55, key: "Volume", group: Group.Audio, name: "Volume", min: 0.0, max: 300.0, def: 100.0, unit: "%" })
     t.push(ParamInfo { id: 56, key: "Pan", group: Group.Audio, name: "Pan", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    let chn = ["Master", "Red", "Green", "Blue"]
+    let chk = ["CvM", "CvR", "CvG", "CvB"]
+    let pts = ["black", "shadow", "mid", "light", "white"]
+    for ch in 0..4 {
+        for i in 0..5 {
+            t.push(ParamInfo { id: 57 + ch * 5 + i, key: "${chk[ch]}${i}", group: Group.Curves, name: "${chn[ch]} ${pts[i]}", min: 0.0, max: 100.0, def: i.to_f64() * 25.0, unit: "%" })
+        }
+    }
+    let bn = ["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"]
+    for b in 0..6 {
+        t.push(ParamInfo { id: 77 + b * 3, key: "Hsl${bn[b]}H", group: Group.Hsl, name: "${bn[b]} hue", min: -60.0, max: 60.0, def: 0.0, unit: "°" })
+        t.push(ParamInfo { id: 78 + b * 3, key: "Hsl${bn[b]}S", group: Group.Hsl, name: "${bn[b]} saturation", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+        t.push(ParamInfo { id: 79 + b * 3, key: "Hsl${bn[b]}L", group: Group.Hsl, name: "${bn[b]} lightness", min: -100.0, max: 100.0, def: 0.0, unit: "" })
+    }
     t
 }

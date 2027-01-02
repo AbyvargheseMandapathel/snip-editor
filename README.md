@@ -26,7 +26,7 @@
 - [The editor](#the-editor)
 - [Editing with an AI](#editing-with-an-ai)
 - [What you can do to a clip](#what-you-can-do-to-a-clip)
-- [The 32 AI tools](#the-32-ai-tools)
+- [The 41 AI tools](#the-41-ai-tools)
 - [Export](#export)
 - [Build from source](#build-from-source)
 - [How it works](#how-it-works)
@@ -60,11 +60,10 @@ Releases are built by [GitHub Actions](.github/workflows/release.yml) when a ver
 
 | Area | What it does |
 |---|---|
-| **Library tabs** (left) | **Media**: every imported file is a picture card with its name, type and length. Drag files in from Explorer, press *Import*, or copy files and press **Ctrl+V**. **FX**, **Filters** and **Trans**: pick one to apply it to the selected clip. **Layers**: Title, Colour, Gradient and Adjustment layer (an adjustment layer applies its settings to everything below it). **Export**: the file to write and the Export button. |
-| **Monitor** (centre) | Play, previous and next frame, and the time under the picture. The real picture, drawn by ffmpeg. While the timeline plays, one ffmpeg draws the next few seconds ahead of the playhead, so the picture keeps the project frame rate (30 frames a second for a 30 fps project). Playback waits about a second at the start to fill that buffer, and the playhead follows the clock, so the sound stays in step. |
-| **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *FX*, *Key* (green screen and masks) and *Sound*. Every number has `-` and `+` steps and a reset button. |
-| **RAM box** (bottom right) | Shows how much memory Snip is using right now, updated every second. Drag it anywhere. |
-| **Tools row** | Split, **Extract audio** (copies the selected video's sound onto its own green sound track and silences the video, so each can be trimmed, moved, faded or deleted separately), Move, Trim in and out, Delete, and timeline zoom. |
+| **Library tabs** (left) | Two rows of tabs. **Media**: every imported file is a picture card; drag files in from Explorer, press *Import*, or copy files and press **Ctrl+V**. **Effects**, **Filters**, **Trans**: pick one to apply it to the selected clip. **Layers**: Title, Colour, Gradient and Adjustment layer. **Tools**: sound automation (fade in and out, duck under speech, pan sweep), multicam cutting, nesting a clip into one, markers, loudness and scopes. **Export**: format, quality, file, and the extra files (captions, EDL, Final Cut XML, OpenTimelineIO). **Project**: save, open and new project, picture size and frame rate. |
+| **Monitor** (centre) | Play, previous and next frame, jump to the start or end, a seek bar, and the time under the picture. The real picture, drawn by ffmpeg. While the timeline plays, one ffmpeg draws the next few seconds ahead of the playhead, so the picture keeps the project frame rate (30 frames a second for a 30 fps project). Playback waits about a second at the start to fill that buffer, and the playhead follows the clock, so the sound stays in step. |
+| **Inspector** (right) | Tabs for *Move*, *Light*, *Colour*, *Curves*, *HSL*, *FX*, *Key* (green screen and masks) and *Sound*. Every setting is a slider with its value and a reset button. *Curves* is a tone-curve editor (master, red, green, blue; drag the five points). *HSL* changes hue, saturation and lightness for six colour bands. Precision edits (slip, roll, ripple delete) sit under *Move*. |
+| **Tools row** | Split, Delete, **Extract audio** (copies the selected video's sound onto its own green sound track and silences the video, so each can be trimmed, moved, faded or deleted separately), Move, Trim in and out, Delete, and timeline zoom. |
 | **Timeline** | Video tracks (V1, V2, ...) and sound tracks (A1, A2, ...). Each track can be hidden, muted or locked. Tracks higher in the list cover the ones below. |
 
 **Mouse**
@@ -164,22 +163,24 @@ These are the names the tools and the inspector accept. `list_options` returns t
 | **Loop animations** | Pulse, Float, Swing, Shake, Blink, Spin |
 | **Keyframes** | Any numeric setting, with easings Smooth, Linear, Ease in, Ease out, Hold, Overshoot, Bounce, Elastic |
 | **Speed** | 0.1x to 10x, reverse, and speed ramps: Slow middle, Hero, Bullet, Speed up, Slow down, Fast start, Fast end, Montage |
-| **Sound** | Volume, pan, fades, voice changer, noise removal, clear voice, even loudness, bass and treble |
+| **Sound** | Volume, pan, fades, voice changer, noise removal, clear voice, even loudness, bass and treble, a tone band (EQ), compressor, echo, reverb (made from short echoes) and a limiter |
 
 ---
 
-## The 32 AI tools
+## The 41 AI tools
 
 | Group | Tools |
 |---|---|
-| **Read** | `get_project`, `list_options`, `get_status` |
+| **Read** | `get_project`, `list_options`, `get_status`, `analyze_loudness` |
 | **Media** | `import_media`, `remove_silence`, `mark_beats`, `detect_scenes`, `reverse_clip` |
 | **Build the timeline** | `add_clip`, `add_title`, `add_captions`, `add_shape`, `update_track` |
 | **Change clips** | `update_clips`, `trim_clip`, `split_clips`, `extract_audio`, `delete_clips`, `set_keyframes`, `speed_curve`, `apply_look`, `set_transition` |
+| **Precision edits** | `slip_clip` (new footage inside a clip), `roll_edit` (move a cut between two clips), `remove_range` (lift or extract a stretch of time across tracks), `multicam_cut` (switch between synchronised camera tracks), `nest_range` (draw clips into one new clip) |
+| **Sound automation** | `automate_audio` (fade in and out, swell, duck, duck under other sound tracks, pan sweep) |
 | **Project** | `set_project`, `set_markers`, `project_file` |
 | **Batching and history** | `edit_batch` (many edits, one undo step), `undo`, `redo` |
-| **Show the person** | `playhead` (move the playhead or select clips), `preview_frame` |
-| **Output** | `export`, `cancel_export` |
+| **Show the person** | `playhead` (move the playhead or select clips), `preview_frame`, `scopes` (waveform, RGB parade, vectorscope, histogram) |
+| **Output** | `export`, `cancel_export`, `export_timeline` (EDL, Final Cut XML, OpenTimelineIO, SRT, WebVTT, marker CSV) |
 
 Tool arguments are checked before anything runs. A misspelled or unknown argument is rejected with the list of valid names, so an assistant can correct itself.
 
@@ -187,9 +188,11 @@ Tool arguments are checked before anything runs. A misspelled or unknown argumen
 
 ## Export
 
-`export` renders the timeline with ffmpeg in the background. Formats: **mp4, mov, mkv, webm, gif**, and sound-only **mp3, wav, m4a, flac, ogg**. You can set a start and end, a width, and a quality of low, medium or high. `get_status` reports progress and `cancel_export` stops it.
+`export` renders the timeline with ffmpeg in the background. Formats: **mp4, mov, mkv, webm, gif**, and sound-only **mp3, wav, m4a, flac, ogg**. The `codec` option picks **h264** (default), **h265**, **prores** (ProRes 422 HQ, in .mov) or **mjpeg** (in .mov). A name with a number pattern such as `frame_%05d.png` writes a **PNG sequence**. You can set a start and end, a width, and a quality of low, medium or high. `get_status` reports progress and `cancel_export` stops it.
 
-In the editor, use **Export** at the top right.
+`export_timeline` writes other files from the same timeline: a **CMX 3600 EDL** (one event per file clip), **Final Cut Pro XML** (`fcpxml` 1.9: file clips connected in lanes, with cuts and trims but not effects) and **OpenTimelineIO** JSON (one track per track), **SRT** and **WebVTT** subtitles (from captions, or from titles when there are no captions), and a **marker list** as CSV. `analyze_loudness` measures integrated loudness (LUFS), loudness range and true peak, and `scopes` draws a waveform, RGB parade, vectorscope or histogram of one frame to a PNG.
+
+In the editor, use **Export** at the top right, or the **Export** tab of the library: pick a format and quality, then Export. The same tab writes captions, an edit list, Final Cut XML, OpenTimelineIO and the marker list next to the file; the **Tools** tab measures loudness and saves scopes. The **Sound** tab of the inspector has the compressor, echo, reverb, tone band and limiter, and the inspector has Slip, Roll and Ripple delete buttons for the selected clip.
 
 ---
 
@@ -223,7 +226,7 @@ Folders only organise the files. All of them belong to one `snip` namespace, so 
 | `core/presets.blood` | Title styles, filters, effects |
 | `core/project_io.blood` | Project files |
 | `render/render.blood`, `render/ffx.blood` | Builds the ffmpeg filter graph (export and preview) and runs ffmpeg |
-| `tools/tools.blood`, `tools_schema.blood`, `media_tools.blood`, `jsonw.blood`, `server.blood` | The 32 tools and the MCP server |
+| `tools/tools.blood`, `tools_schema.blood`, `media_tools.blood`, `jsonw.blood`, `server.blood` | The 41 tools and the MCP server |
 | `tools/live.blood` | The link between `--mcp` and an open window |
 | `ui/window.blood` | The editor window |
 | `tests/` | Tests for the editing core, the graph builder and the tools |
