@@ -1,0 +1,121 @@
+/// More editing tools in the style of a full editor: slip, roll edit and removing a time range.
+namespace snip
+
+/// Moves the footage inside a clip without moving or resizing the clip (a "slip").
+pub fn t_slip_clip(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let id = ji(a, "id") ?? { fail no("\"id\" is needed") }
+    let c = find_clip(p, id)?
+    unlocked(p, [id])?
+    let by = jf(a, "by") ?? { fail no("\"by\" is needed: seconds to move the footage inside the clip (negative shows earlier footage)") }
+    let loc = p.locate(id) ?? { fail no("There is no clip with id $id") }
+    let mi = p.clip_media(c) ?? { fail no("\"${c.name}\" is not a file clip, so it has no footage to slip") }
+    if p.media[mi].kind == MediaKind.Image || c.freeze { fail no("\"${c.name}\" is a still picture, so there is nothing to slip") }
+    let fps = p.fps()
+    let room = std.f64.max(p.media[mi].dur - c.src_len(fps), 0.0)
+    let want = c.in_s + by
+    let got = std.f64.clamp(want, 0.0, room)
+    p.tracks[loc.0].clips[loc.1].in_s = got
+    let moved = got - c.in_s
+    jobj([("slipped", jn(moved)), ("source_start", jn(got)), ("limited", if std.f64.abs(got - want) > 0.0005 { "true" } else { "false" }), ("clip", clip_json(p, find_clip(p, id)?, false))])
+}
+
+/// Moves the cut between two touching clips on a track: one gets shorter, the other longer.
+pub fn t_roll_edit(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let lid = ji(a, "left_id") ?? { fail no("\"left_id\" is needed: the clip before the cut") }
+    let x = need_at(p, a, "time")?
+    let l = find_clip(p, lid)?
+    unlocked(p, [lid])?
+    let loc = p.locate(lid) ?? { fail no("There is no clip with id $lid") }
+    let t = loc.0
+    let i = loc.1
+    if i + 1 >= p.tracks[t].clips.len() { fail no("There is no clip after \"${l.name}\" on its track, so there is no cut to move") }
+    let r = p.tracks[t].clips[i + 1].clone()
+    if r.start != l.end() {
+        fail no("\"${l.name}\" and the next clip do not touch (a gap of ${jn(p.secs(r.start - l.end()))} s lies between them). A roll edit needs a cut.")
+    }
+    if x <= l.start || x >= r.end() {
+        fail no("The new cut must lie between ${jn(p.secs(l.start))} s and ${jn(p.secs(r.end()))} s")
+    }
+    let d = x - l.end()
+    if d != 0 {
+        if d > 0 {
+            p.trim_start(r.id, d, false)
+            p.trim_end(lid, d, false)
+        } else {
+            p.trim_end(lid, d, false)
+            p.trim_start(r.id, d, false)
+        }
+        let l2 = find_clip(p, lid)?
+        let r2 = find_clip(p, r.id)?
+        if l2.end() != x || r2.start != x {
+            fail no("There is not enough footage to move the cut to ${jn(p.secs(x))} s")
+        }
+    }
+    jobj([("cut", jn(p.secs(x))), ("left", clip_json(p, find_clip(p, lid)?, false)), ("right", clip_json(p, find_clip(p, r.id)?, false))])
+}
+
+priv fn cross_ids(p: Project, at: i64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for ti in 0..p.tracks.len() {
+        if p.tracks[ti].locked { continue }
+        if p.tracks[ti].clip_at(at) is .Some(ci) {
+            if p.tracks[ti].clips[ci].start < at { ids.push(p.tracks[ti].clips[ci].id) }
+        }
+    }
+    ids
+}
+
+/// Removes everything between frames `s` and `e` from the unlocked tracks (closing the gap when `ripple`). Answers how many clips went.
+priv fn cut_out(mut p: Project, s: i64, e: i64, ripple: bool) -> u64 {
+    // Cut at the far end first, so the ids found for the near end are still right.
+    let hi = cross_ids(p, e)
+    for k in 0..hi.len() { let _r = p.split(hi[k], e) }
+    let lo = cross_ids(p, s)
+    for k in 0..lo.len() { let _r = p.split(lo[k], s) }
+    let inside: Vec<u64> = []
+    for ti in 0..p.tracks.len() {
+        if p.tracks[ti].locked { continue }
+        for ci in 0..p.tracks[ti].clips.len() {
+            let c = p.tracks[ti].clips[ci].clone()
+            if c.start >= s && c.end() <= e { inside.push(c.id) }
+        }
+    }
+    p.remove(inside.clone(), false)
+    if ripple {
+        let d = e - s
+        for ti in 0..p.tracks.len() {
+            if p.tracks[ti].locked { continue }
+            for ci in 0..p.tracks[ti].clips.len() {
+                if p.tracks[ti].clips[ci].start >= e { p.tracks[ti].clips[ci].start -= d }
+            }
+        }
+        let keep: Vec<Marker> = []
+        for k in 0..p.markers.len() {
+            let m = p.markers[k].clone()
+            if m.f >= s && m.f < e { continue }
+            if m.f >= e { m.f -= d }
+            keep.push(m)
+        }
+        p.markers = keep
+    }
+    inside.len()
+}
+
+/// Takes a stretch of time out of every unlocked track. With ripple (the default) the later
+/// clips and markers move left to close it ("extract"); without, a gap stays ("lift").
+pub fn t_remove_range(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let s = need_at(p, a, "start")?
+    let e = need_at(p, a, "end")?
+    if e <= s { fail no("\"end\" must be after \"start\"") }
+    let ripple = jb(a, "ripple") ?? true
+    for ti in 0..p.tracks.len() {
+        if !p.tracks[ti].locked { continue }
+        for ci in 0..p.tracks[ti].clips.len() {
+            let c = p.tracks[ti].clips[ci].clone()
+            let hit = if ripple { c.end() > s } else { c.end() > s && c.start < e }
+            if hit { fail no("Track \"${p.tracks[ti].name}\" is locked and has clips in or after this range. Unlock it with update_track first.") }
+        }
+    }
+    let n = cut_out(mut p, s, e, ripple)
+    jobj([("removed_clips", "$n"), ("seconds", jn(p.secs(e - s))), ("ripple", if ripple { "true" } else { "false" }), ("duration", jn(p.secs(p.len())))])
+}

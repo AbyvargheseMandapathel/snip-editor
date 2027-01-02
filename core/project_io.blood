@@ -6,10 +6,29 @@ pub fn project_to_json(p: Project) -> str {
     std.json.format_pretty(std.json.encode(p)) ?? std.json.encode(p)
 }
 
+/// Files saved before the compressor, echo, reverb, tone band and limiter existed lack those sound
+/// settings. The decoder needs every field, so add them, switched off, to each clip's sound block
+/// (`keep_pitch` is its last field and is found nowhere else).
+priv fn upgrade_text(text: str) -> str {
+    if text.contains("\"eq_gain\"") || !text.contains("\"keep_pitch\"") { return text.clone() }
+    let add = ", \"comp\": 0.0, \"echo\": 0.0, \"reverb\": 0.0, \"eq_freq\": 1000.0, \"eq_gain\": 0.0, \"limiter\": false"
+    text.replace("\"keep_pitch\": true", "\"keep_pitch\": true${add}")
+        .replace("\"keep_pitch\": false", "\"keep_pitch\": false${add}")
+        .replace("\"keep_pitch\":true", "\"keep_pitch\":true${add}")
+        .replace("\"keep_pitch\":false", "\"keep_pitch\":false${add}")
+}
+
 /// Reads a project from JSON text.
 pub fn project_from_json(text: str) -> Project fails { std.json.Bad } {
-    let p: Project = std.json.decode(text)?
-    for t in 0..p.tracks.len() { p.tracks[t].sort() }
+    let p: Project = std.json.decode(upgrade_text(text))?
+    let table = param_table()
+    for t in 0..p.tracks.len() {
+        // Files from before the curves and HSL settings hold fewer values per clip; fill in the rest.
+        for i in 0..p.tracks[t].clips.len() {
+            while p.tracks[t].clips[i].props.v.len() < table.len() { p.tracks[t].clips[i].props.v.push(table[p.tracks[t].clips[i].props.v.len()].def) }
+        }
+        p.tracks[t].sort()
+    }
     p
 }
 

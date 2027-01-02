@@ -49,3 +49,23 @@ test "srt writes title clips in time order" {
     let s = write_srt(p)
     assert s == "1\n00:00:00,000 --> 00:00:01,000\nFirst\n\n2\n00:00:02,000 --> 00:00:03,000\nSecond\n\n"
 }
+
+test "a project saved before curves and HSL existed still opens" {
+    let p = project_new()
+    let mid = p.id()
+    p.media.push(Media {
+        id: mid, path: "a.mp4", name: "a", kind: MediaKind.Video, dur: 10.0, w: 1920, h: 1080, fps: 30.0,
+        has_audio: true, codec: "h264", hdr: false, proxy: .None, missing: false,
+    })
+    let c = p.make_clip(mid, 0) ?? { return }
+    let _i = p.insert(0, c)
+    p.tracks[0].clips[0].props.v[P_BLUR] = 9.0
+    // Cut the value list back to what 0.4 wrote.
+    while p.tracks[0].clips[0].props.v.len() > 57 { let _x = p.tracks[0].clips[0].props.v.try_pop() }
+    let q = project_from_json(project_to_json(p)) catch { std.json.Bad { .. } => project_new() }
+    assert q.tracks[0].clips.len() == 1
+    assert q.tracks[0].clips[0].props.v.len() == NP
+    assert q.tracks[0].clips[0].props.v[P_BLUR] == 9.0
+    assert q.tracks[0].clips[0].props.v[P_CURVE + 2] == 50.0
+    assert q.tracks[0].clips[0].props.v[P_HSL] == 0.0
+}

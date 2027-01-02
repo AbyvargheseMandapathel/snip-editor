@@ -1,0 +1,308 @@
+/// Writing the timeline to other programs' formats (EDL, SRT, WebVTT, marker list), and measuring
+/// it: loudness and picture scopes.
+namespace snip
+
+priv fn zpad(n: i64, width: u64) -> str {
+    let s = "${n}"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// Frames as non-drop timecode HH:MM:SS:FF at a whole frame rate.
+priv fn timecode(f: i64, fps: f64) -> str {
+    let r = std.num.max(std.f64.round(fps).to_i64(), 1)
+    let t = std.num.max(f, 0)
+    let ff = t % r
+    let total = t / r
+    "${zpad(total / 3600, 2)}:${zpad((total / 60) % 60, 2)}:${zpad(total % 60, 2)}:${zpad(ff, 2)}"
+}
+
+/// Seconds as HH:MM:SS,mmm (SRT) or HH:MM:SS.mmm (WebVTT).
+priv fn clock(secs: f64, sep: str) -> str {
+    let ms = std.num.max(std.f64.round(secs * 1000.0).to_i64(), 0)
+    "${zpad(ms / 3600000, 2)}:${zpad((ms / 60000) % 60, 2)}:${zpad((ms / 1000) % 60, 2)}$sep${zpad(ms % 1000, 3)}"
+}
+
+priv fn csv_cell(s: str) -> str { "\"${s.replace("\"", "\"\"")}\"" }
+
+priv fn edl_text(p: Project) -> (str, u64) {
+    let fps = p.fps()
+    let lines: Vec<str> = ["TITLE: ${p.name}", "FCM: NON-DROP FRAME", ""]
+    let n: u64 = 0
+    for ti in 0..p.tracks.len() {
+        let kind = if p.tracks[ti].kind == TrackKind.Video { "V" } else { "A" }
+        for ci in 0..p.tracks[ti].clips.len() {
+            let c = p.tracks[ti].clips[ci].clone()
+            if c.disabled { continue }
+            let mi = p.clip_media(c) ?? { continue }
+            n += 1
+            let src_in = p.frames(c.in_s)
+            let src_out = p.frames(c.in_s + c.src_len(fps))
+            lines.push("${zpad(n.to_i64(), 3)}  AX       $kind     C        ${timecode(src_in, fps)} ${timecode(src_out, fps)} ${timecode(c.start, fps)} ${timecode(c.end(), fps)}")
+            if std.f64.abs(c.speed - 1.0) > 0.001 && c.ramp.len() == 0 {
+                lines.push("M2   AX       ${jn(c.speed * fps)}                ${timecode(src_in, fps)}")
+            }
+            lines.push("* FROM CLIP NAME: ${c.name}")
+            lines.push("* SOURCE FILE: ${p.media[mi].path}")
+            lines.push("")
+        }
+    }
+    (std.text.join(lines, "\n"), n)
+}
+
+priv fn cues_of(p: Project) -> Vec<(f64, f64, str)> {
+    let caps: Vec<(f64, f64, str)> = []
+    let all: Vec<(f64, f64, str)> = []
+    for ti in 0..p.tracks.len() {
+        for ci in 0..p.tracks[ti].clips.len() {
+            let c = p.tracks[ti].clips[ci].clone()
+            match c.src {
+                Src.Text { style } => {
+                    let cue = (p.secs(c.start), p.secs(c.end()), style.text.clone())
+                    all.push(cue.clone())
+                    if style.caption { caps.push(cue) }
+                }
+                _ => ()
+            }
+        }
+    }
+    let use_list = if caps.len() > 0 { caps } else { all }
+    use_list.sort_by { l, r => std.Ord.cmp(l.0, r.0) }
+    use_list
+}
+
+priv fn subtitle_text(p: Project, vtt: bool) -> (str, u64) {
+    let cues = cues_of(p)
+    let sep = if vtt { "." } else { "," }
+    let lines: Vec<str> = []
+    if vtt { lines.push("WEBVTT"); lines.push("") }
+    for i in 0..cues.len() {
+        if !vtt { lines.push("${i + 1}") }
+        lines.push("${clock(cues[i].0, sep)} --> ${clock(cues[i].1, sep)}")
+        lines.push(cues[i].2.clone())
+        lines.push("")
+    }
+    (std.text.join(lines, "\n"), cues.len())
+}
+
+priv fn markers_text(p: Project) -> (str, u64) {
+    let fps = p.fps()
+    let lines: Vec<str> = ["name,seconds,timecode"]
+    for i in 0..p.markers.len() {
+        let m = p.markers[i].clone()
+        lines.push("${csv_cell(m.name)},${jn(p.secs(m.f))},${timecode(m.f, fps)}")
+    }
+    (std.text.join(lines, "\n"), p.markers.len())
+}
+
+// ---------------------------------------------------------------- FCPXML and OpenTimelineIO
+
+priv fn xesc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// `file:///C:/dir/name.mp4` for a path.
+priv fn file_url(path: str) -> str {
+    let s = path.replace("\\", "/").replace(" ", "%20")
+    if s.starts_with("/") { "file://$s" } else { "file:///$s" }
+}
+
+/// Frames as a rational time in seconds, such as `90/30s`, at the project's own frame rate.
+priv fn rat(p: Project, frames: i64) -> str { "${frames * p.fps_den.to_i64()}/${p.fps_num.to_i64()}s" }
+
+/// Final Cut Pro X's XML (version 1.9): a gap spanning the timeline with every clip connected to it,
+/// video tracks in lanes 1, 2 .. and sound tracks in lanes -1, -2 ..
+priv fn fcpxml_text(p: Project) -> (str, u64) {
+    let fps_n = p.fps_num.to_i64()
+    let fps_d = p.fps_den.to_i64()
+    let assets: Vec<str> = []
+    let used: Vec<u64> = []
+    let body: Vec<str> = []
+    let n: u64 = 0
+    let vlane: i64 = 0
+    let alane: i64 = 0
+    for ti in 0..p.tracks.len() {
+        let video = p.tracks[ti].kind == TrackKind.Video
+        let lane: i64 = 0
+        if video {
+            vlane += 1
+            lane = vlane
+        } else {
+            alane -= 1
+            lane = alane
+        }
+        for ci in 0..p.tracks[ti].clips.len() {
+            let c = p.tracks[ti].clips[ci].clone()
+            let mi = p.clip_media(c) ?? { continue }
+            let m = p.media[mi].clone()
+            if !used.contains(m.id) {
+                used.push(m.id)
+                let av = if m.kind == MediaKind.Audio { "hasAudio=\"1\"" } else if m.kind == MediaKind.Image { "hasVideo=\"1\"" } else { "hasVideo=\"1\" hasAudio=\"1\"" }
+                let dur = if m.kind == MediaKind.Image { p.frames(3600.0) } else { p.frames(m.dur) }
+                assets.push("    <asset id=\"a${m.id}\" name=\"${xesc(m.name)}\" start=\"0s\" duration=\"${rat(p, dur)}\" $av format=\"r1\" src=\"${xesc(file_url(m.path))}\"/>")
+            }
+            n += 1
+            let start = if m.kind == MediaKind.Image { 0 } else { p.frames(c.in_s) }
+            body.push("            <asset-clip ref=\"a${m.id}\" lane=\"$lane\" offset=\"${rat(p, c.start)}\" name=\"${xesc(c.name)}\" start=\"${rat(p, start)}\" duration=\"${rat(p, c.len)}\"${if c.disabled { " enabled=\"0\"" } else { "" }}/>")
+        }
+    }
+    let total = std.num.max(p.len(), 1)
+    let out: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "<fcpxml version=\"1.9\">", "  <resources>",
+        "    <format id=\"r1\" name=\"Snip ${p.w}x${p.h}\" frameDuration=\"${fps_d}/${fps_n}s\" width=\"${p.w}\" height=\"${p.h}\"/>",
+    ]
+    for i in 0..assets.len() { out.push(assets[i].clone()) }
+    out.push("  </resources>")
+    out.push("  <library>")
+    out.push("    <event name=\"Snip\">")
+    out.push("      <project name=\"${xesc(p.name)}\">")
+    out.push("        <sequence format=\"r1\" duration=\"${rat(p, total)}\" tcStart=\"0s\" tcFormat=\"NDF\">")
+    out.push("          <spine>")
+    out.push("            <gap name=\"Gap\" offset=\"0s\" start=\"0s\" duration=\"${rat(p, total)}\">")
+    for i in 0..body.len() { out.push(body[i].clone()) }
+    out.push("            </gap>")
+    out.push("          </spine>")
+    out.push("        </sequence>")
+    out.push("      </project>")
+    out.push("    </event>")
+    out.push("  </library>")
+    out.push("</fcpxml>")
+    (std.text.join(out, "\n"), n)
+}
+
+priv fn otio_time(p: Project, frames: i64) -> str {
+    "{\"OTIO_SCHEMA\": \"RationalTime.1\", \"rate\": ${jn(p.fps())}, \"value\": $frames}"
+}
+
+priv fn otio_range(p: Project, start: i64, len: i64) -> str {
+    "{\"OTIO_SCHEMA\": \"TimeRange.1\", \"start_time\": ${otio_time(p, start)}, \"duration\": ${otio_time(p, len)}}"
+}
+
+/// OpenTimelineIO JSON: one track per timeline track, gaps made explicit.
+priv fn otio_text(p: Project) -> (str, u64) {
+    let tracks: Vec<str> = []
+    let n: u64 = 0
+    for ti in 0..p.tracks.len() {
+        let kids: Vec<str> = []
+        let at: i64 = 0
+        for ci in 0..p.tracks[ti].clips.len() {
+            let c = p.tracks[ti].clips[ci].clone()
+            let mi = p.clip_media(c) ?? { continue }
+            let m = p.media[mi].clone()
+            if c.start > at {
+                kids.push("{\"OTIO_SCHEMA\": \"Gap.1\", \"name\": \"\", \"metadata\": {}, \"effects\": [], \"markers\": [], \"source_range\": ${otio_range(p, 0, c.start - at)}}")
+            }
+            let src0 = if m.kind == MediaKind.Image { 0 } else { p.frames(c.in_s) }
+            let avail = if m.kind == MediaKind.Image { p.frames(3600.0) } else { p.frames(m.dur) }
+            let mref = "{\"OTIO_SCHEMA\": \"ExternalReference.1\", \"metadata\": {}, \"target_url\": ${jq(file_url(m.path))}, \"available_range\": ${otio_range(p, 0, avail)}}"
+            kids.push("{\"OTIO_SCHEMA\": \"Clip.2\", \"name\": ${jq(c.name)}, \"metadata\": {}, \"effects\": [], \"markers\": [], \"enabled\": ${if c.disabled { "false" } else { "true" }}, \"media_references\": {\"DEFAULT_MEDIA\": $mref}, \"active_media_reference_key\": \"DEFAULT_MEDIA\", \"source_range\": ${otio_range(p, src0, c.len)}}")
+            at = c.end()
+            n += 1
+        }
+        let kind = if p.tracks[ti].kind == TrackKind.Video { "Video" } else { "Audio" }
+        tracks.push("{\"OTIO_SCHEMA\": \"Track.1\", \"name\": ${jq(p.tracks[ti].name)}, \"kind\": \"$kind\", \"metadata\": {}, \"effects\": [], \"markers\": [], \"children\": [${std.text.join(kids, ", ")}]}")
+    }
+    let stack = "{\"OTIO_SCHEMA\": \"Stack.1\", \"name\": \"tracks\", \"metadata\": {}, \"effects\": [], \"markers\": [], \"children\": [${std.text.join(tracks, ", ")}]}"
+    ("{\"OTIO_SCHEMA\": \"Timeline.1\", \"name\": ${jq(p.name)}, \"metadata\": {}, \"global_start_time\": null, \"tracks\": $stack}", n)
+}
+
+/// Writes the timeline to an EDL, FCPXML, OpenTimelineIO, a subtitle file or a marker list.
+pub fn t_export_timeline(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let fmt = js(a, "format") ?? { fail no("\"format\" is needed: edl, srt, vtt, markers_csv, fcpxml or otio") }
+    let out = js(a, "output") ?? { fail no("\"output\" is needed: the full path of the file to write") }
+    let made = match fmt {
+        "edl" => edl_text(e.p)
+        "srt" => subtitle_text(e.p, false)
+        "vtt" => subtitle_text(e.p, true)
+        "markers_csv" => markers_text(e.p)
+        "fcpxml" => fcpxml_text(e.p)
+        "otio" => otio_text(e.p)
+        _ => fail no("\"format\" must be edl, srt, vtt, markers_csv, fcpxml or otio")
+    }
+    if made.1 == 0 {
+        let what = match fmt {
+            "edl" => "There are no clips made from files on the timeline"
+            "fcpxml" => "There are no clips made from files on the timeline"
+            "otio" => "There are no clips made from files on the timeline"
+            "markers_csv" => "There are no markers"
+            _ => "There are no titles or captions on the timeline"
+        }
+        fail no(what)
+    }
+    std.sys.Fs.write_atomic(out.clone(), "${made.0}\n") catch { std.sys.IoError { .. } => fail no("Could not write \"$out\"") }
+    jobj([("file", jq(out)), ("format", jq(fmt)), ("entries", "${made.1}")])
+}
+
+// ---------------------------------------------------------------- measuring
+
+priv fn num_after(line: str, key: str) -> Option<f64> {
+    let pr = line.split_once(key) catch { std.NotFound => return .None }
+    let words = pr.after.split_whitespace()
+    if words.len() == 0 { return .None }
+    .Some(std.num.parse_f64(words[0]) ?? { return .None })
+}
+
+/// Measures the loudness of the timeline's sound (EBU R128: integrated, range and true peak).
+pub fn t_analyze_loudness(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail } {
+    if !ffmpeg_ready() { fail no("ffmpeg could not be started. Install ffmpeg and make sure it is on PATH.") }
+    let range = export_range(e.p, a)?
+    let g = build_graph(e.p, range.0, range.1, 1, 0, "${temp_dir()}/snip_loud")
+    if !g.has_audio { fail no("There is no sound on the timeline to measure") }
+    let gp = "${temp_dir()}/snip_loud_graph.txt"
+    // The meter is one more link in the same graph (ffmpeg refuses -af on a graph's output).
+    std.sys.Fs.write_atomic(gp.clone(), "${g.script};[aout]ebur128=peak=true[lo]") catch { std.sys.IoError { .. } => fail no("Could not write the measuring graph") }
+    let args: Vec<str> = ["-hide_banner", "-nostats"]
+    for i in 0..g.inputs.len() { args.push(g.inputs[i].clone()) }
+    add_all(mut args, ["-/filter_complex", gp, "-map", "[lo]", "-f", "null", "-"])
+    let r = run_prog("ffmpeg", args)
+    if r.code != 0 {
+        let msg = r.err.trim()
+        let cut: u64 = if msg.len() > 400 { msg.len() - 400 } else { 0 }
+        fail no("ffmpeg could not measure the sound: ${tail_from(msg, cut)}")
+    }
+    let lines = r.err.lines()
+    let in_summary = false
+    let lufs: Option<f64> = .None
+    let lra: Option<f64> = .None
+    let peak: Option<f64> = .None
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.contains("Summary:") { in_summary = true; continue }
+        if !in_summary { continue }
+        if l.starts_with("I:") { lufs = num_after(l, "I:") }
+        if l.starts_with("LRA:") { lra = num_after(l, "LRA:") }
+        if l.starts_with("Peak:") { peak = num_after(l, "Peak:") }
+    }
+    let li = lufs ?? { fail no("ffmpeg gave no loudness result (the sound may be silent)") }
+    let o: Vec<(str, str)> = [("integrated_lufs", jn(li)), ("seconds", jn(range.1 - range.0))]
+    if lra is .Some(x) { o.push(("loudness_range_lu", jn(x))) }
+    if peak is .Some(x) { o.push(("true_peak_dbfs", jn(x))) }
+    o.push(("hint", jq("Streaming services aim for about -14 LUFS and broadcast for -23 LUFS. Use update_clips volume, compressor and limiter to get there.")))
+    jobj(o)
+}
+
+/// Draws a picture scope of one frame of the timeline: waveform, parade, vectorscope or histogram.
+pub fn t_scopes(mut e: Engine, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail } {
+    if !ffmpeg_ready() { fail no("ffmpeg could not be started. Install ffmpeg and make sure it is on PATH.") }
+    let kind = js(a, "kind") ?? "waveform"
+    let vf = match kind {
+        "waveform" => "waveform=intensity=0.4:graticule=green"
+        "parade" => "waveform=intensity=0.4:display=parade:components=7:graticule=green"
+        "vectorscope" => "vectorscope=mode=color3:graticule=green"
+        "histogram" => "histogram=display_mode=overlay:levels_mode=logarithmic"
+        _ => fail no("\"kind\" must be waveform, parade, vectorscope or histogram")
+    }
+    let t = jf(a, "time") ?? e.head
+    let fps = e.p.fps()
+    let g = build_graph(e.p, t, t + 3.0 / fps, 3, 960, "${temp_dir()}/snip_scope")
+    let out = js(a, "output") ?? "${temp_dir()}/snip_scope_$kind.png"
+    let gp = "${temp_dir()}/snip_scope_graph.txt"
+    std.sys.Fs.write_atomic(gp.clone(), "${g.script};[vout]$vf[so]") catch { std.sys.IoError { .. } => fail no("Could not write the scope graph") }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error"]
+    for i in 0..g.inputs.len() { args.push(g.inputs[i].clone()) }
+    add_all(mut args, ["-/filter_complex", gp, "-map", "[so]", "-frames:v", "1", "-update", "1"])
+    args.push(out.clone())
+    let r = run_prog("ffmpeg", args)
+    if r.code != 0 { fail no("ffmpeg could not draw the scope: ${r.err.trim()}") }
+    jobj([("file", jq(out)), ("kind", jq(kind)), ("time", jn(t))])
+}

@@ -146,6 +146,30 @@ priv fn grade(c: Clip, at: f64) -> Vec<str> {
         f.push("colorbalance=rh=${n4(t.0)}:gh=${n4(t.1)}:bh=${n4(t.2)}")
     }
     if p[P_HUE] != 0.0 { f.push("hue=h=${n4(p[P_HUE])}") }
+    // HSL mixer: each colour band gets its own hue, saturation and lightness shift.
+    let bands = ["r", "y", "g", "c", "b", "m"]
+    for b in 0..6 {
+        let h = p[P_HSL + b * 3]
+        let sv = p[P_HSL + b * 3 + 1]
+        let lv = p[P_HSL + b * 3 + 2]
+        if h != 0.0 || sv != 0.0 || lv != 0.0 {
+            f.push("huesaturation=hue=${n4(h * 3.0)}:saturation=${n4(sv / 100.0)}:intensity=${n4(lv / 100.0)}:colors=${bands[b]}:strength=4")
+        }
+    }
+    // Curves: master first, then each channel; a channel is written only when it differs from the straight line.
+    let chans = ["master", "red", "green", "blue"]
+    let spec: Vec<str> = []
+    for ch in 0..4 {
+        let moved = false
+        let pts = ""
+        for i in 0..5 {
+            let y = std.f64.clamp(p[P_CURVE + ch * 5 + i] / 100.0, 0.0, 1.0)
+            if y != i.to_f64() * 0.25 { moved = true }
+            pts = "$pts${if i > 0 { " " } else { "" }}${n4(i.to_f64() * 0.25)}/${n4(y)}"
+        }
+        if moved { spec.push("${chans[ch]}='$pts'") }
+    }
+    if spec.len() > 0 { f.push("curves=interp=pchip:${std.text.join(spec, ":")}") }
     f
 }
 
@@ -611,8 +635,22 @@ priv fn sound(mut g: GB, p: Project, t: Track, c: Clip, in_ix: u64, w0: f64, w1:
     if c.afx.treble != 0.0 { chain.push("treble=g=${n4(c.afx.treble)}") }
     let vf = voice_fx(c.afx.voice)
     if vf != "" { chain.push(vf) }
+    if c.afx.eq_gain != 0.0 { chain.push("equalizer=f=${n4(std.f64.clamp(c.afx.eq_freq, 40.0, 16000.0))}:t=q:w=1:g=${n4(c.afx.eq_gain)}") }
+    if c.afx.comp > 0.0 {
+        let k = std.f64.clamp(c.afx.comp, 0.0, 100.0) / 100.0
+        chain.push("acompressor=threshold=${n4(-12.0 - k * 18.0)}dB:ratio=${n4(2.0 + k * 6.0)}:attack=10:release=200:makeup=${n4(1.0 + k * 3.0)}")
+    }
+    if c.afx.echo > 0.0 {
+        let k = std.f64.clamp(c.afx.echo, 0.0, 100.0) / 100.0
+        chain.push("aecho=0.8:0.85:${n4(120.0 + k * 300.0)}:${n4(0.15 + k * 0.45)}")
+    }
+    if c.afx.reverb > 0.0 {
+        let k = std.f64.clamp(c.afx.reverb, 0.0, 100.0) / 100.0
+        chain.push("aecho=0.8:0.9:40|70|110|170:${n4(0.5 * k)}|${n4(0.4 * k)}|${n4(0.3 * k)}|${n4(0.2 * k)}")
+    }
     if c.afx.level { chain.push("dynaudnorm=f=150:g=15") }
     chain.push("volume=${n4(pm[P_VOLUME] / 100.0 * t.volume)}")
+    if c.afx.limiter { chain.push("alimiter=limit=0.891:level=disabled") }
     if pm[P_PAN] != 0.0 {
         let l = std.f64.clamp(1.0 - pm[P_PAN] / 100.0, 0.0, 1.0)
         let r = std.f64.clamp(1.0 + pm[P_PAN] / 100.0, 0.0, 1.0)

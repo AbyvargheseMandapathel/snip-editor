@@ -194,3 +194,182 @@ test "captions, markers and project settings" {
     assert w.contains("one")
     assert w.contains("00:00:01,000 --> 00:00:02,000") || w.contains("00:00:02,000 --> 00:00:04,000")
 }
+
+test "slip moves the footage inside a clip and stops at the ends of the file" {
+    let e = engine_with_video()
+    let r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id},\"source_start\":1,\"source_end\":4}")
+    assert r.ok
+    let cid = ji(parsed(r.text), "id") ?? 0
+    let s = call(mut e, "slip_clip", "{\"id\":${cid},\"by\":2}")
+    assert s.ok
+    assert jf(parsed(s.text), "source_start") == .Some(3.0)
+    assert e.p.tracks[0].clips[0].len == 90
+    assert e.p.tracks[0].clips[0].start == 0
+    let far = call(mut e, "slip_clip", "{\"id\":${cid},\"by\":99}")
+    assert far.ok
+    assert jf(parsed(far.text), "source_start") == .Some(7.0)
+    assert jb(parsed(far.text), "limited") == .Some(true)
+    let back = call(mut e, "slip_clip", "{\"id\":${cid},\"by\":-99}")
+    assert jf(parsed(back.text), "source_start") == .Some(0.0)
+}
+
+test "roll edit moves a cut and keeps the total length" {
+    let e = engine_with_video()
+    let r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cid = ji(parsed(r.text), "id") ?? 0
+    let _s = call(mut e, "split_clips", "{\"time\":4}")
+    assert e.p.tracks[0].clips.len() == 2
+    let roll = call(mut e, "roll_edit", "{\"left_id\":${cid},\"time\":5}")
+    assert roll.ok
+    assert e.p.tracks[0].clips[0].len == 150
+    assert e.p.tracks[0].clips[1].start == 150
+    assert e.p.tracks[0].clips[1].len == 150
+    assert e.p.len() == 300
+    let outside = call(mut e, "roll_edit", "{\"left_id\":${cid},\"time\":20}")
+    assert !outside.ok
+    assert e.p.tracks[0].clips[0].len == 150
+}
+
+test "remove_range closes the gap, or leaves it when ripple is off" {
+    let e = engine_with_video()
+    let _r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cut = call(mut e, "remove_range", "{\"start\":2,\"end\":4}")
+    assert cut.ok
+    assert e.p.len() == 240
+    assert e.p.tracks[0].clips.len() == 2
+    let u = call(mut e, "undo", "{}")
+    assert u.ok
+    assert e.p.len() == 300
+    assert e.p.tracks[0].clips.len() == 1
+    let lift = call(mut e, "remove_range", "{\"start\":2,\"end\":4,\"ripple\":false}")
+    assert lift.ok
+    assert e.p.len() == 300
+    assert e.p.tracks[0].clips.len() == 2
+    let bad = call(mut e, "remove_range", "{\"start\":4,\"end\":2}")
+    assert !bad.ok
+}
+
+test "sound settings are stored, limited and listed" {
+    let e = engine_with_video()
+    let r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cid = ji(parsed(r.text), "id") ?? 0
+    let u = call(mut e, "update_clips", "{\"ids\":[${cid}],\"compressor\":50,\"echo\":500,\"eq_freq\":2000,\"eq_gain\":6,\"limiter\":true}")
+    assert u.ok
+    let a = e.p.tracks[0].clips[0].afx.clone()
+    assert a.comp == 50.0
+    assert a.echo == 100.0
+    assert a.eq_gain == 6.0
+    assert a.limiter
+    assert u.text.contains("compressor")
+    assert u.text.contains("limiter")
+}
+
+test "export_timeline needs something to write" {
+    let e = engine_with_video()
+    let none = call(mut e, "export_timeline", "{\"format\":\"edl\",\"output\":\"t.edl\"}")
+    assert !none.ok
+    let _r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let edl = call(mut e, "export_timeline", "{\"format\":\"edl\",\"output\":\"t.edl\"}")
+    assert edl.ok
+    assert ji(parsed(edl.text), "entries") == .Some(1)
+    let bad = call(mut e, "export_timeline", "{\"format\":\"xml\",\"output\":\"t.xml\"}")
+    assert !bad.ok
+}
+
+test "curves and HSL settings are stored in range and listed" {
+    let e = engine_with_video()
+    let r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cid = ji(parsed(r.text), "id") ?? 0
+    let u = call(mut e, "update_clips", "{\"ids\":[${cid}],\"settings\":{\"Master mid\":65,\"Red shadow\":40,\"Blue hue\":-30,\"Green saturation\":-100}}")
+    assert u.ok
+    assert e.p.tracks[0].clips[0].props.get(P_CURVE + 2) == 65.0
+    assert e.p.tracks[0].clips[0].props.get(P_CURVE + 5 + 1) == 40.0
+    assert e.p.tracks[0].clips[0].props.get(P_HSL + 4 * 3) == -30.0
+    assert e.p.tracks[0].clips[0].props.get(P_HSL + 2 * 3 + 1) == -100.0
+    assert u.text.contains("Master mid")
+    let bad = call(mut e, "update_clips", "{\"ids\":[${cid}],\"settings\":{\"Master mid\":140}}")
+    assert !bad.ok
+    let bad2 = call(mut e, "update_clips", "{\"ids\":[${cid}],\"settings\":{\"Red hue\":90}}")
+    assert !bad2.ok
+}
+
+test "the parameter table has one entry per id" {
+    let t = param_table()
+    assert t.len() == NP
+    for i in 0..t.len() { assert t[i].id == i }
+    assert t[P_CURVE + 4].name == "Master white"
+    assert t[P_CURVE + 19].name == "Blue white"
+    assert t[P_HSL].name == "Red hue"
+    assert t[P_HSL + 17].name == "Magenta lightness"
+}
+
+test "automate_audio writes volume keys and refuses unknown shapes" {
+    let e = engine_with_video()
+    let r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let cid = ji(parsed(r.text), "id") ?? 0
+    let f = call(mut e, "automate_audio", "{\"id\":${cid},\"shape\":\"fade_in\",\"seconds\":2}")
+    assert f.ok
+    assert e.p.tracks[0].clips[0].props.keyed(P_VOLUME)
+    assert e.p.tracks[0].clips[0].props.at(P_VOLUME, 0.0) == 0.0
+    assert e.p.tracks[0].clips[0].props.at(P_VOLUME, 60.0) == 100.0
+    let d = call(mut e, "automate_audio", "{\"id\":${cid},\"shape\":\"duck\",\"start\":3,\"end\":5,\"level\":20}")
+    assert d.ok
+    assert e.p.tracks[0].clips[0].props.at(P_VOLUME, 120.0) == 20.0
+    assert e.p.tracks[0].clips[0].props.at(P_VOLUME, 0.0) == 100.0
+    let none = call(mut e, "automate_audio", "{\"id\":${cid},\"shape\":\"auto_duck\"}")
+    assert !none.ok
+    let bad = call(mut e, "automate_audio", "{\"id\":${cid},\"shape\":\"wobble\"}")
+    assert !bad.ok
+    let c = call(mut e, "automate_audio", "{\"id\":${cid},\"shape\":\"clear\"}")
+    assert c.ok
+    assert !e.p.tracks[0].clips[0].props.keyed(P_VOLUME)
+    assert e.p.tracks[0].clips[0].props.get(P_VOLUME) == 100.0
+}
+
+test "auto_duck dips under sound on another track" {
+    let e = engine_with_video()
+    let m = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id},\"start\":0}")
+    let music = ji(parsed(m.text), "id") ?? 0
+    // The same file again, on a sound track, from 4 s: this stands for the speech.
+    let at = e.p.add_track(TrackKind.Audio)
+    let voice = e.p.make_clip(e.p.media[0].id, 120) ?? { return }
+    let _v = e.p.insert(at, voice)
+    let d = call(mut e, "automate_audio", "{\"id\":${music},\"shape\":\"auto_duck\",\"level\":30}")
+    assert d.ok
+    assert e.p.tracks[0].clips[0].props.at(P_VOLUME, 30.0) == 100.0
+    assert e.p.tracks[0].clips[0].props.at(P_VOLUME, 200.0) == 30.0
+}
+
+test "multicam_cut switches between angles" {
+    let e = engine_with_video()
+    let a = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id},\"start\":0}")
+    let b = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id},\"start\":0,\"track_id\":${e.p.tracks[1].id}}")
+    let ia = ji(parsed(a.text), "id") ?? 0
+    let ib = ji(parsed(b.text), "id") ?? 0
+    let one = call(mut e, "multicam_cut", "{\"angles\":[${ia}],\"every\":2}")
+    assert !one.ok
+    let r = call(mut e, "multicam_cut", "{\"angles\":[${ia},${ib}],\"cuts\":[{\"time\":3,\"angle\":1},{\"time\":6,\"angle\":0}]}")
+    assert r.ok
+    assert e.p.tracks[0].clips.len() == 3
+    assert e.p.tracks[1].clips.len() == 3
+    assert !e.p.tracks[0].clips[0].disabled
+    assert e.p.tracks[0].clips[1].disabled
+    assert !e.p.tracks[0].clips[2].disabled
+    assert e.p.tracks[1].clips[0].disabled
+    assert !e.p.tracks[1].clips[1].disabled
+    assert e.p.tracks[1].clips[2].disabled
+    let u = call(mut e, "undo", "{}")
+    assert u.ok
+    assert e.p.tracks[0].clips.len() == 1
+}
+
+test "fcpxml and otio list the clips" {
+    let e = engine_with_video()
+    let _r = call(mut e, "add_clip", "{\"media_id\":${e.p.media[0].id}}")
+    let x = call(mut e, "export_timeline", "{\"format\":\"fcpxml\",\"output\":\"t.fcpxml\"}")
+    assert x.ok
+    assert ji(parsed(x.text), "entries") == .Some(1)
+    let o = call(mut e, "export_timeline", "{\"format\":\"otio\",\"output\":\"t.otio\"}")
+    assert o.ok
+    assert ji(parsed(o.text), "entries") == .Some(1)
+}

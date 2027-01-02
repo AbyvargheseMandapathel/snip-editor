@@ -1,0 +1,203 @@
+/// Sound automation written as keyframes (fades, ducking under speech, swells, pan sweeps), multicam
+/// cutting between synchronised angles, and "nesting" a stretch of the timeline into one clip.
+namespace snip
+
+/// The clip's normal volume: its highest keyed value, or the plain value when it is not animated.
+priv fn base_volume(c: Clip) -> f64 {
+    let base = c.props.get(P_VOLUME)
+    for i in 0..c.props.keys.len() {
+        if c.props.keys[i].p == P_VOLUME {
+            for j in 0..c.props.keys[i].ks.len() { base = std.f64.max(base, c.props.keys[i].ks[j].v) }
+        }
+    }
+    base
+}
+
+priv fn put_key(mut p: Project, loc: (u64, u64), pid: u64, f: i64, v: f64) {
+    p.tracks[loc.0].clips[loc.1].props.set_key(pid, std.num.max(f, 0), v)
+}
+
+/// Stretches of time (in frames) during which any of `spans` lies, merged where they touch.
+priv fn merge_spans(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    spans.sort_by { l, r => std.Ord.cmp(l.0, r.0) }
+    let out: Vec<(i64, i64)> = []
+    for i in 0..spans.len() {
+        if out.len() > 0 && spans[i].0 <= out[out.len() - 1].1 + 1 {
+            out[out.len() - 1].1 = std.num.max(out[out.len() - 1].1, spans[i].1)
+        } else {
+            out.push(spans[i])
+        }
+    }
+    out
+}
+
+/// Writes volume or pan keyframes for a clip: fade_in, fade_out, duck, auto_duck, swell, pan_sweep or clear.
+pub fn t_automate_audio(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let id = ji(a, "id") ?? { fail no("\"id\" is needed") }
+    let c = find_clip(p, id)?
+    unlocked(p, [id])?
+    let shape = js(a, "shape") ?? { fail no("\"shape\" is needed: fade_in, fade_out, duck, auto_duck, swell, pan_sweep or clear") }
+    let loc = p.locate(id) ?? { fail no("There is no clip with id $id") }
+    let base = base_volume(c)
+    let ramp = p.frames(std.f64.clamp(jf(a, "seconds") ?? 1.0, 0.05, 600.0))
+    let len = c.len
+    let written: u64 = 0
+    match shape {
+        "clear" => {
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(P_VOLUME, 0.0)
+            p.tracks[loc.0].clips[loc.1].props.v[P_VOLUME] = base
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(P_PAN, 0.0)
+        }
+        "fade_in" => {
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(P_VOLUME, 0.0)
+            put_key(mut p, loc, P_VOLUME, 0, 0.0)
+            put_key(mut p, loc, P_VOLUME, std.num.min(ramp, len), base)
+            written = 2
+        }
+        "fade_out" => {
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(P_VOLUME, 0.0)
+            put_key(mut p, loc, P_VOLUME, std.num.max(len - ramp, 0), base)
+            put_key(mut p, loc, P_VOLUME, len, 0.0)
+            written = 2
+        }
+        "swell" => {
+            let to = std.f64.clamp(jf(a, "level") ?? 100.0, 0.0, 300.0)
+            let from = std.f64.clamp(jf(a, "from") ?? 0.0, 0.0, 300.0)
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(P_VOLUME, 0.0)
+            put_key(mut p, loc, P_VOLUME, 0, from)
+            put_key(mut p, loc, P_VOLUME, len, to)
+            written = 2
+        }
+        "pan_sweep" => {
+            let from = std.f64.clamp(jf(a, "from") ?? -100.0, -100.0, 100.0)
+            let to = std.f64.clamp(jf(a, "to") ?? 100.0, -100.0, 100.0)
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(P_PAN, 0.0)
+            put_key(mut p, loc, P_PAN, 0, from)
+            put_key(mut p, loc, P_PAN, len, to)
+            written = 2
+        }
+        _ => {
+            if shape != "duck" && shape != "auto_duck" { fail no("\"shape\" must be fade_in, fade_out, duck, auto_duck, swell, pan_sweep or clear") }
+            let level = std.f64.clamp(jf(a, "level") ?? base * 0.25, 0.0, 300.0)
+            let r = std.num.max(p.frames(jf(a, "ramp") ?? 0.3), 1)
+            let spans: Vec<(i64, i64)> = []
+            if shape == "duck" {
+                let s = need_at(p, a, "start")?
+                let e = need_at(p, a, "end")?
+                if e <= s { fail no("\"end\" must be after \"start\"") }
+                spans.push((s - c.start, e - c.start))
+            } else {
+                // Under every sound clip on another sound track (or the listed clips).
+                let under = jids(jget(a, "under"))
+                for ti in 0..p.tracks.len() {
+                    if p.tracks[ti].muted || ti == loc.0 { continue }
+                    if under.len() == 0 && p.tracks[ti].kind != TrackKind.Audio { continue }
+                    for ci in 0..p.tracks[ti].clips.len() {
+                        let o = p.tracks[ti].clips[ci].clone()
+                        if o.disabled || o.muted { continue }
+                        if under.len() > 0 && !under.contains(o.id) { continue }
+                        if o.end() <= c.start || o.start >= c.end() { continue }
+                        spans.push((o.start - c.start, o.end() - c.start))
+                    }
+                }
+                if spans.len() == 0 { fail no("There is no sound on another track over this clip to duck under. Name clips with \"under\", or use shape \"duck\" with a start and end.") }
+            }
+            let merged = merge_spans(mut spans)
+            p.tracks[loc.0].clips[loc.1].props.clear_keys(P_VOLUME, 0.0)
+            p.tracks[loc.0].clips[loc.1].props.v[P_VOLUME] = base
+            put_key(mut p, loc, P_VOLUME, 0, base)
+            for i in 0..merged.len() {
+                let s = std.num.max(merged[i].0, 0)
+                let e = std.num.min(merged[i].1, len)
+                if e <= s { continue }
+                if s - r > 0 { put_key(mut p, loc, P_VOLUME, s - r, base) }
+                put_key(mut p, loc, P_VOLUME, s, level)
+                put_key(mut p, loc, P_VOLUME, e, level)
+                if e + r < len { put_key(mut p, loc, P_VOLUME, e + r, base) }
+                written += 4
+            }
+            if written == 0 { fail no("Nothing to duck: the stretch lies outside the clip") }
+        }
+    }
+    jobj([("shape", jq(shape)), ("keys_written", "$written"), ("clip", clip_json(p, find_clip(p, id)?, false))])
+}
+
+// ---------------------------------------------------------------- multicam
+
+/// Index of the clip covering frame `f` on track `t`.
+priv fn angle_at(p: Project, t: u64, f: i64) -> Option<u64> { p.tracks[t].clip_at(f) }
+
+/// Cuts between angles (clips on different tracks that cover the same stretch of time): the angle
+/// chosen for each stretch stays on, the others are switched off there. "cuts" lists {time, angle}
+/// (angle counts from 0); or give "every" seconds to rotate through the angles.
+pub fn t_multicam_cut(mut p: Project, a: std.json.Value) -> str fails { Fail } {
+    let ids = jids(jget(a, "angles"))
+    if ids.len() < 2 { fail no("\"angles\" needs at least two clip ids, one per camera, on different tracks") }
+    unlocked(p, ids.clone())?
+    let tracks: Vec<u64> = []
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for k in 0..ids.len() {
+        let c = find_clip(p, ids[k])?
+        let loc = p.locate(ids[k]) ?? { fail no("There is no clip with id ${ids[k]}") }
+        if tracks.contains(loc.0) { fail no("Angles must be on different tracks; clip ${ids[k]} shares a track with another angle") }
+        tracks.push(loc.0)
+        if k == 0 {
+            lo = c.start
+            hi = c.end()
+        } else {
+            lo = std.num.max(lo, c.start)
+            hi = std.num.min(hi, c.end())
+        }
+    }
+    if hi <= lo { fail no("The angles do not overlap in time, so there is nothing to cut between") }
+    // Boundaries: (frame, angle) where each angle starts to show.
+    let marks: Vec<(i64, u64)> = []
+    let items = jitems(jget(a, "cuts"))
+    if items.len() > 0 {
+        for i in 0..items.len() {
+            let t = need_at(p, items[i], "time")?
+            let ang = ji(items[i], "angle") ?? { fail no("Each cut needs an \"angle\" (0 is the first clip in \"angles\")") }
+            if ang >= ids.len() { fail no("Angle $ang does not exist; there are ${ids.len()} angles (0 to ${ids.len() - 1})") }
+            if t > lo && t < hi { marks.push((t, ang)) }
+        }
+        marks.sort_by { l, r => std.Ord.cmp(l.0, r.0) }
+    } else {
+        let every = jf(a, "every") ?? { fail no("Give \"cuts\" (a list of {time, angle}) or \"every\" (seconds between cuts)") }
+        if every < 0.2 { fail no("\"every\" must be at least 0.2 seconds") }
+        let step = std.num.max(p.frames(every), 1)
+        let t = lo + step
+        let n: u64 = 1
+        while t < hi {
+            marks.push((t, n % ids.len()))
+            t += step
+            n += 1
+        }
+    }
+    let first = ji(a, "first") ?? 0
+    if first >= ids.len() { fail no("\"first\" must be an angle from 0 to ${ids.len() - 1}") }
+    // Cut every angle at every boundary.
+    for m in 0..marks.len() {
+        for k in 0..tracks.len() {
+            if angle_at(p, tracks[k], marks[m].0) is .Some(ci) {
+                let cl = p.tracks[tracks[k]].clips[ci].clone()
+                if cl.start < marks[m].0 && cl.end() > marks[m].0 { let _r = p.split(cl.id, marks[m].0) }
+            }
+        }
+    }
+    // Switch each piece on or off.
+    let pieces: u64 = 0
+    for k in 0..tracks.len() {
+        for ci in 0..p.tracks[tracks[k]].clips.len() {
+            let cl = p.tracks[tracks[k]].clips[ci].clone()
+            if cl.start < lo || cl.end() > hi { continue }
+            let show = first
+            for m in 0..marks.len() {
+                if marks[m].0 <= cl.start { show = marks[m].1 }
+            }
+            p.tracks[tracks[k]].clips[ci].disabled = show != k
+            pieces += 1
+        }
+    }
+    jobj([("cuts", "${marks.len()}"), ("pieces", "$pieces"), ("from", jn(p.secs(lo))), ("to", jn(p.secs(hi)))])
+}
