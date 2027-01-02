@@ -63,6 +63,10 @@ pub enum Msg {
     Fx { k: u64, dir: i64 }
     /// Sets a sound effect from its slider: 0 compressor, 1 echo, 2 reverb, 3 tone gain.
     SetFx { k: u64, v: f32 }
+    /// Typing in a value box: `p` is a setting id, or 1000 + a sound effect.
+    EditText { p: u64, c: ui.FieldChange }
+    /// Enter: stop typing in a value box.
+    EditDone
     /// Sets one setting of the selected clip from its slider.
     SetParam { p: u64, v: f32 }
     /// Moves the playhead with the seek slider (a frame number).
@@ -143,6 +147,9 @@ pub struct App {
     pub co_ms: i64
     /// An action waiting for a second press to confirm: 1 new, 2 open, 3 overwrite on save.
     pub confirm: u64
+    /// The value box being typed in (its id + 1; 0 for none) and its text.
+    pub edit_p: u64
+    pub edit_f: ui.TextField
 }
 
 /// A new, empty window state.
@@ -152,7 +159,7 @@ priv fn default_export() -> str needs { std.sys.Env } {
 }
 
 pub fn app_new() -> App needs { std.sys.Env } {
-    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0, pv_cur: .None, pv_nxt: .None, pv_seq: 0, buffering: false, buf_t0: 0, pv_shown: -1, fmt: 0, qual: 2, curve_ch: 0, curve_pt: 0, band: 0, proj_f: ui.TextField { value: "" }, co_id: 0, co_p: 0, co_ms: 0, confirm: 0 }
+    App { e: engine_new(), head: 0, sel: .None, tab: 0, playing: false, pps: 48.0, note: "", import_f: ui.TextField { value: "" }, export_f: ui.TextField { value: default_export() }, busy: false, audio: 0, live_on: false, drag: .None, lib_drag: .None, ltab: 0, thumbs: [], frame: ui.ImageId.none(), frame_head: -1, frame_ver: 0, ver: 0, tok: 0, sched_head: -1, sched_ver: 0, want: false, progress: 0.0, play_ms0: 0, play_head0: 0, pv_cur: .None, pv_nxt: .None, pv_seq: 0, buffering: false, buf_t0: 0, pv_shown: -1, fmt: 0, qual: 2, curve_ch: 0, curve_pt: 0, band: 0, proj_f: ui.TextField { value: "" }, co_id: 0, co_p: 0, co_ms: 0, confirm: 0, edit_p: 0, edit_f: ui.TextField { value: "" } }
 }
 
 /// Export formats offered in the window: label, file extension, video codec ("" for the default).
@@ -244,6 +251,8 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods { cmd: true }, Msg.Redo)
     v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods { cmd: true }, Msg.ProjSave)
     v.key(ui.KeyIn.Char { ch: 109 }, ui.Mods {}, Msg.AddMarker)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.EditDone)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EditDone)
     v.stack("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
             top_bar(a, mut v)
@@ -671,11 +680,11 @@ priv fn inspector(a: App, mut v: ui.View<Msg>) {
                     let groups = tabs[a.tab].1.clone()
                     for i in 0..table.len() {
                         let info = table[i].clone()
-                        if groups.contains(info.group) { param_row(mut v, cl, info) }
+                        if groups.contains(info.group) { param_row(a, mut v, cl, info) }
                     }
                 }
                 if a.tab == 0 { edit_rows(mut v) }
-                if a.tab == 7 { fx_rows(mut v, cl) }
+                if a.tab == 7 { fx_rows(a, mut v, cl) }
             }
         }
     }
@@ -698,25 +707,28 @@ priv fn edit_rows(mut v: ui.View<Msg>) {
 }
 
 /// One sound-effect line with a slider: name, slider, value.
-priv fn fx_slider(mut v: ui.View<Msg>, k: u64, name: str, value: f64, lo: f64, hi: f64) {
+priv fn fx_slider(a: App, mut v: ui.View<Msg>, k: u64, name: str, value: f64, lo: f64, hi: f64) {
     let changed = value != 0.0
     let nm = v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     let num = v.style(ui.Style { color: .Some(if changed { ACCENT() } else { MUTED() }), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Right) })
-    v.row("fx${k}", ui.Box { gap: 4.0, align: .Center, h: .Fixed { pt: 26.0 } }) { mut v =>
-        v.col("fxnb${k}", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v => v.text("fxn${k}", name, nm) }
-        slider_bar(mut v, "fxs${k}", value, lo, hi, 108.0, 2, k)
-        v.col("fxvb${k}", ui.Box { w: .Fixed { pt: 46.0 } }) { mut v => v.text("fxv${k}", jn(std.f64.round(value)), num) }
+    let _n = num
+    v.col("fx${k}", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("fxn${k}", name, nm)
+        v.row("fxr${k}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            slider_bar(mut v, "fxs${k}", value, lo, hi, 204.0, 2, k)
+            value_box(a, mut v, "fxv${k}", 1000 + k, jn(std.f64.round(value)))
+        }
     }
 }
 
 /// Compressor, echo, reverb, a tone band and a limiter for the selected clip's sound.
-priv fn fx_rows(mut v: ui.View<Msg>, cl: Clip) {
+priv fn fx_rows(a: App, mut v: ui.View<Msg>, cl: Clip) {
     let f = cl.afx
     panel_title(mut v, "fxt", "SOUND EFFECTS")
-    fx_slider(mut v, 0, "Compressor", f.comp, 0.0, 100.0)
-    fx_slider(mut v, 1, "Echo", f.echo, 0.0, 100.0)
-    fx_slider(mut v, 2, "Reverb", f.reverb, 0.0, 100.0)
-    fx_slider(mut v, 3, "Tone gain dB", f.eq_gain, -18.0, 18.0)
+    fx_slider(a, mut v, 0, "Compressor", f.comp, 0.0, 100.0)
+    fx_slider(a, mut v, 1, "Echo", f.echo, 0.0, 100.0)
+    fx_slider(a, mut v, 2, "Reverb", f.reverb, 0.0, 100.0)
+    fx_slider(a, mut v, 3, "Tone gain dB", f.eq_gain, -18.0, 18.0)
     let small = v.style(ui.Style { bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2e38)), radius: 4.0, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true } })
     let lbl = v.style(ui.Style { color: .Some(if f.eq_gain != 0.0 { ACCENT() } else { MUTED() }), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     v.row("fx4", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -962,7 +974,10 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
     match msg {
         .Undo => { let _r = tc(mut a, "undo", "{}") }
         .Redo => { let _r = tc(mut a, "redo", "{}") }
-        .Select { id } => a.sel = .Some(id)
+        .Select { id } => {
+            a.sel = .Some(id)
+            a.edit_p = 0
+        }
         .Split => {
             let ids = match a.sel {
                 .Some(id) => ",\"ids\":[$id]"
@@ -1090,6 +1105,7 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
         }
         .Tab { i } => a.tab = i
         .SetParam { p: pid, v: val } => {
+            a.edit_p = 0
             if a.sel is .Some(id) {
                 let info = param_table()[pid]
                 set_setting(mut a, id, pid, std.f64.clamp(std.f64.round(val.to_f64() * 10.0) / 10.0, info.min, info.max), false)
@@ -1365,7 +1381,47 @@ pub fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> ne
                 a.note = "Select a clip on the timeline first."
             }
         }
+        .EditDone => a.edit_p = 0
+        .EditText { p: pid, c } => {
+            if a.sel is .Some(id) {
+                if p.clip(id) is .Some(cl) {
+                    if a.edit_p != pid + 1 {
+                        a.edit_p = pid + 1
+                        let start = if pid < 1000 { param_text(cl, pid) } else {
+                            let f = cl.afx
+                            jn(std.f64.round(match pid - 1000 {
+                                0 => f.comp
+                                1 => f.echo
+                                2 => f.reverb
+                                _ => f.eq_gain
+                            }))
+                        }
+                        a.edit_f = ui.TextField { value: start }
+                    }
+                    let _x = a.edit_f.apply_change(c)
+                    let typed = a.edit_f.value.replace("%", "").replace("°", "").trim()
+                    let parsed: Option<f64> = try { .Some(std.num.parse_f64(typed)?) } catch { std.Malformed { .. } => .None }
+                    if parsed is .Some(x) {
+                        if pid < 1000 {
+                            let info = param_table()[pid]
+                            set_setting(mut a, id, pid, std.f64.clamp(x, info.min, info.max), false)
+                        } else {
+                            let k = pid - 1000
+                            let body = match k {
+                                0 => "\"compressor\":${jn(std.f64.clamp(x, 0.0, 100.0))}"
+                                1 => "\"echo\":${jn(std.f64.clamp(x, 0.0, 100.0))}"
+                                2 => "\"reverb\":${jn(std.f64.clamp(x, 0.0, 100.0))}"
+                                _ => "\"eq_gain\":${jn(std.f64.clamp(x, -18.0, 18.0))}"
+                            }
+                            let r = tc(mut a, "update_clips", "{\"ids\":[$id],$body}")
+                            a.note = if r.ok { "" } else { r.text.clone() }
+                        }
+                    }
+                }
+            }
+        }
         .SetFx { k, v: fv } => {
+            a.edit_p = 0
             if a.sel is .Some(id) {
                 let x = std.f64.round(fv.to_f64())
                 let body = match k {

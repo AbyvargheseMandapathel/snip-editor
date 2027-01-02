@@ -61,27 +61,45 @@ priv fn slider_drag_msg(mode: u8, pid: u64, lo: f32, hi: f32, ev: ui.DragEvent) 
     if mode == 1 { .Some(Msg.Scrub { v: val }) } else if mode == 2 { .Some(Msg.SetFx { k: pid, v: val }) } else { .Some(Msg.SetParam { p: pid, v: val }) }
 }
 
-/// One setting as `name  ----o----  value  ↺`. Dragging the slider sets the value.
-priv fn param_row(mut v: ui.View<Msg>, cl: Clip, info: ParamInfo) {
+/// A box showing a number that can be typed over. `id` is a setting id, or 1000 + a sound effect.
+priv fn value_box(a: App, mut v: ui.View<Msg>, key: str, id: u64, shown: str) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 5.0), radius: 8.0, bg: .Some(c(0x0c0d10)), color: .Some(TEXT()),
+        border_w: 1.0, border: .Some(if a.edit_p == id + 1 { ACCENT() } else { LINE() }),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_align: .Some(ui.TextAlign.Center),
+    })
+    let f = if a.edit_p == id + 1 { a.edit_f.clone() } else { ui.TextField { value: shown.clone() } }
+    v.col("${key}vb", ui.Box { w: .Fixed { pt: 62.0 } }) { mut v =>
+        v.text_field("${key}tf", "Value", f, .{ style: st }, |move ch| Msg.EditText { p: id, c: ch })
+    }
+}
+
+/// The text a setting shows in its box.
+priv fn param_text(cl: Clip, pid: u64) -> str { fmt_val(std.f64.round(cl.props.get(pid) * 10.0) / 10.0) }
+
+/// One setting: its name and a reset button, then a wide slider and a box to type the number in.
+priv fn param_row(a: App, mut v: ui.View<Msg>, cl: Clip, info: ParamInfo) {
     let pid = info.id
     let val = cl.props.get(pid)
     let changed = val != info.def
     let keyed = cl.props.keyed(pid)
-    let name = v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
-    let num = v.style(ui.Style { color: .Some(if changed { ACCENT() } else { MUTED() }), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Right) })
+    let name = v.style(ui.Style { color: .Some(if changed { TEXT() } else { c(0xc4c8d2) }), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let unit = v.style(ui.Style { color: .Some(MUTED()), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     let rst = v.style(ui.Style {
-        bg: .Some(PANEL2()), hover_bg: .Some(c(0x2a2f3a)), radius: 4.0, color: .Some(if changed { TEXT() } else { MUTED() }),
-        font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Center),
+        bg: .Some(ui.Color.srgb(0, 0, 0, 0.0)), hover_bg: .Some(c(0x2a2f3a)), radius: 4.0, color: .Some(if changed { ACCENT() } else { MUTED() }),
+        font: ui.Font.sized(10.0, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Center),
     })
-    v.row("pr${pid}", ui.Box { gap: 4.0, align: .Center, h: .Fixed { pt: 26.0 } }) { mut v =>
-        v.col("pnb${pid}", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v =>
-            v.text("pn${pid}", short_text(if keyed { "◆ ${info.name}" } else { info.name.clone() }, 15), name)
+    v.col("pr${pid}", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("prh${pid}", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            v.text("pn${pid}", if keyed { "◆ ${info.name}" } else { info.name.clone() }, name)
+            if info.unit.len() > 0 { v.text("pu${pid}", info.unit, unit) }
+            v.space()
+            if changed { v.button_box("pr${pid}x", "Reset", .Fixed { pt: 40.0 }, .Fixed { pt: 18.0 }, rst, Msg.Reset { p: pid }) }
         }
-        slider_bar(mut v, "ps${pid}", val, info.min, info.max, 108.0, 0, pid)
-        v.col("pvb${pid}", ui.Box { w: .Fixed { pt: 46.0 } }) { mut v =>
-            v.text("pv${pid}", "${fmt_val(std.f64.round(val * 10.0) / 10.0)}${info.unit}", num)
+        v.row("prb${pid}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            slider_bar(mut v, "ps${pid}", val, info.min, info.max, 204.0, 0, pid)
+            value_box(a, mut v, "pv${pid}", pid, param_text(cl, pid))
         }
-        v.button_box("pr${pid}x", "×", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }, rst, Msg.Reset { p: pid })
     }
 }
 
@@ -219,7 +237,7 @@ priv fn hsl_panel(a: App, mut v: ui.View<Msg>, cl: Clip) {
     }
     v.text("hbn", "${names[a.band]} band", v.style(ui.Style { color: .Some(TEXT()), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
     let table = param_table()
-    for k in 0..3 { param_row(mut v, cl, table[P_HSL + a.band * 3 + k].clone()) }
+    for k in 0..3 { param_row(a, mut v, cl, table[P_HSL + a.band * 3 + k].clone()) }
     sbtn(mut v, "hslreset", "Reset this band", 120.0, Msg.BandReset)
 }
 
