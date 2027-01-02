@@ -1,7 +1,7 @@
 /// `snip`: a video editor's document, scene and AI tool layer, served over MCP (`snip.main`).
 Package {
     name: "snip"
-    version: "0.5.0"
+    version: "0.5.1"
     src: "."
     entry: "snip.main"
     deps: [
